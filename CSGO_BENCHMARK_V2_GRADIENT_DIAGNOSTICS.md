@@ -1,4 +1,4 @@
-# 三地图消融的联合训练梯度诊断
+# CSGO Benchmark v2 联合训练梯度诊断
 
 ## 任务与执行状态（2026-11-02）
 
@@ -16,7 +16,7 @@
 2. **P与U的量级和作用方式不同。** P3／P4的辅助／主范数中位数约0.44%／0.30%；U2、B1、B2约17.63%／19.25%／13.81%。P4对生成的辅助方向六次均有利，但不能据此声称其验证优势的机制已被证明。U并非普遍过弱，其方向需分窗口和任务考察。
 3. **both没有表现为持续的P／U相互抵消。** B1、B2确认中P–U各五次同向、一次反向，两辅助自身的总方向均下降。筛查出现过P下降被削弱63.66%的个例，确认未形成持续模式；B2定位侧仍有最高1.78%的主下降抵消，不能概括为所有方向均有益。
 4. **未发现aux-loc临时冻结导致定位私有头梯度泄漏。** 正式窗口与小batch检查共同支持现有冻结路由；辅助头eval与checkpoint门控的源码核对也一致。BF16诊断存在数值分辨限制，正式结论来自通过重建验收的FP32参考，不能据此断言原训练应改为FP32。
-5. **后续先拆解aux-loc共享梯度的两条路径。** 当前共享梯度可能同时经过生成图像路径和定位评估分支的直接参数路径，尚未分别测量；优先做有限的路径诊断，再决定是否约束某个分支。暂不优先重复已完成的权重网格或直接启用全模型PCGrad。
+5. **11 月的三图诊断识别出 aux-loc 的两条候选路径。** 12 月的补测分别量化了经生成图像回传的梯度和定位评价器直接写入共享参数的梯度。[两条路径的独立测量](#aux-loc-paths-20261202)
 6. **三窗口补测修正了单窗口的时间趋势。** B1生成侧4／6组相对改善、定位侧5／6组变差；B2两侧各5／6组改善，但仍有定位抵消增加至1.78%的个例。两组均未表现为主任务余弦统一改善或恶化。B1@1200新增一个P目标微弱局部上升个例，U在其中提供帮助，不能归因为P／U相互抵消。完整配对与判断见文末补测章节。
 
 ## 诊断范围与阶段
@@ -336,7 +336,7 @@ perception的teacher也需按实际分支理解：本轮`feature_source=vision_t
 4. **若共享分路仍不能解释弱项，再检查私有头和有效5D损失。** 本轮完整窗口未覆盖私有生成头，也未拆分定位头有效5维与padding维的梯度；它们是条件性后续检查，不是已定位的原因。
 5. **暂不优先重复权重网格或加入全局协调算法。** 已有P1～P5、U1～U5、B1／B2覆盖ramp、权重、attention及candidate tau等对照。P的加权范数小不等于失效；U／both也不是普遍弱信号。PCGrad／CAGrad仍可作为后续方法，但目前缺少持续干扰及其与评测弱项相对应的证据；GradNorm也不能简化为按一次范数比调权。
 
-### 后续可选：拆分共享aux-loc路径（本轮未执行）
+### 11 月诊断提出的共享 aux-loc 路径拆分方法
 
 若后续需要解释aux-loc为何未稳定保留单辅助优势，可先做有限小batch的分路诊断，再决定是否改训练方法。令两候选图像为`p₀(θ), p₁(θ)`，θ为共享LoRA；保持当前detach的candidate／uncertainty权重，链式法则给出：
 
@@ -526,3 +526,44 @@ EVIDENCE_DIR=outputs_diagnostics/temporal_evidence_review_new
 ```
 
 导出工具在输入缺失／不匹配时退出且不写正式输出，原有结果不会被部分结果替换。补测控制器另有固定输入签名和目录锁；其默认调用仅列计划。本服务器这四项已完成，无需重新运行GPU补测。
+
+<a id="aux-loc-paths-20261202"></a>
+
+## 2026-12-02　用已有 checkpoint 拆分 aux-loc 的共享梯度
+
+12 月 3 日已用同一 checkpoint 配对验收 `legacy` 和 `image_only`。仅经生成图像回传时，测得的评价器直接共享梯度为零，两个主损失的共享梯度与标准模式一致。[新模式的实现与数值验收](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-s2-u2-imageonly)
+
+Seen-10 使用本机可严格加载的 `exp40_1_s2_both@6000`（`exp39@16000` 起步，累计 22000，主定位权重 4、perception 0.05、aux-loc 1）。定位和生成主梯度分别从真实主损失求得，aux-loc 两条路径仅对 U 项求导。本次在 `seen_train` 抽取配对源样本，在共享 GPU 上按 microbatch 1 前向。先在同一组每图一条的 10 个样本上比较诊断种子 17 和 29，再将种子 17 的同一前缀扩展至 128 条。固定地图与帧，诊断种子的变化仍包含 flow 采样及训练模式下的 dropout。
+
+对两张实际进入定位评价器的候选图像分别求像素梯度，再沿生成器回传，得到图像路径。另一次对相同计算图的反传在两个像素边界分别将梯度置零，独立得到评价器直接路径。以未经裁剪的共享 LLM LoRA 为坐标，在每个窗口逐项累积梯度向量，取均值后再算范数和投影。权重按 checkpoint 对应 step 恢复，采用保留 non-reentrant gradient checkpointing 的确定性 FP32 参考，未执行优化器更新。[诊断入口](scripts/probe_aux_loc_paths.py) · [两候选的生成与评价](unilip/model/language_model/unified_unilip.py)
+
+下表的「对生成／定位投影」定义为 `100 × dot(g_path, g_task) / ||g_task||²`，其中 `g_task` 已含训练权重。正值表示沿辅助负梯度走一个小步时，该主损失的一阶下降增强，负值表示抵消。分母为各任务自身梯度的范数平方，与 11 月表格使用的合成主方向及符号约定不同。
+
+| checkpoint | 源样本／种子 | ‖U‖ | ‖图像‖ | ‖直接‖ | 图像对生成 | 直接对生成 | 图像对定位 | 直接对定位 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Seen-10 both @6000 | 10／17 | 0.010965 | 0.009788 | 0.004938 | −0.9987% | −0.0017% | −0.1128% | +0.8891% |
+| Seen-10 both @6000 | 10／29 | 0.013257 | 0.008979 | 0.009759 | +0.7559% | −0.0201% | +0.0364% | −0.5926% |
+| Seen-10 both @6000 | 128／17 | 0.005705 | 0.004249 | 0.003802 | −0.03729% | −0.00825% | +0.00004% | −0.00451% |
+| 三图 U2-only @1800 | 12／17 | 0.025615 | 0.016705 | 0.019323 | +0.01187% | −0.00266% | +0.09889% | −0.76713% |
+
+三图权重为 `exp32_3maps_U2_S2_J8@1800`（J8@5850 起步，主定位权重 8、perception 关闭、aux-loc 1）。`de_ancient`、`de_dust2`、`de_nuke` 各取 4 条。十图 128 条窗口每图 12 或 13 条，包含先导窗口的全部 10 条。正式两组将 24 层的内积和范数平方分别高精度加总，再算余弦和投影。先导两行按其原始全向量 FP32 归约报告。两种归约在正式窗口上的范数相差约千分之一，梯度符号与判断一致。
+
+**梯度流向。** 两个正式窗口的两条共享路径均非零。Seen-10 上图像路径与直接路径的余弦为 0.00122，图像路径范数约为完整 U 的 74.5%。保留图像路径会去掉一个近乎正交的分量，同时降低 U 在共享 LLM 上的总梯度范数。该窗口中，生成方向上较大的负投影来自保留下来的图像路径。定位方向的直接投影仅为 −0.00451%，而十图先导的同一批帧在两组诊断随机数下分别为 +0.8891% 和 −0.5926%。三图纯 U2 的这个窗口提供了更清楚的机制例子，保留图像路径对定位的 +0.09889%，同时移除直接路径的 −0.76713%。两组的 checkpoint、主定位权重及训练配方不同，跨组差异无法单独归因于地图数或 perception。标准 Seen-10 `exp40_s2_U2` 权重尚未在本机找到。image-only 与标准 U2 的实际性能差异要由同配方消融判断。
+
+**验收。** 共享坐标为 24 层、336 个 LoRA 张量、17,596,416 个参数。两个正式窗口分别有 128/128 和 12/12 个微批次在两张候选图上都收到非零像素梯度。独立测量的两条路径之和重建完整 U，逐微批最大相对误差为 2.69×10⁻⁸，窗口平均向量的相对误差分别为 2.65×10⁻⁷ 和 7.99×10⁻⁸。两组各自的首个微批次均检验了 273 个定位私有张量，非零 U 梯度均为 0；移除像素 hook 后重算完整 U 的相对误差均为 0。测量阶段的 GPU 分配峰值分别为 26.24 和 21.00 GiB。投影针对共享 LoRA 上的训练损失，未计入 AdamW 动量、预条件或裁剪。
+
+**本机证据与复现。** 每个 JSON 记录实际帧、采样种子、权重与评测坐标；同名 JSONL 记录逐微批检查。数值摘要包含正式报告 SHA-256 和逐层归并结果。[十图两种随机采样](outputs_diagnostics/aux_loc_path_seen10_20261202/exp40_1_s2_both_6000_10source.json) · [十图 128 条](outputs_diagnostics/aux_loc_path_seen10_20261202/exp40_1_s2_both_6000_128source.json) · [三图纯 U2](outputs_diagnostics/aux_loc_path_seen10_20261202/exp32_3maps_U2_S2_J8_1800_12source.json) · [核验摘要](outputs_diagnostics/aux_loc_path_seen10_20261202/verified_summary.json)
+
+在项目根目录和 UniLIP 环境中，以下命令只读取 checkpoint 并运行梯度探针。每次重跑生成独立目录。
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+mkdir -p outputs_diagnostics
+PROBE_DIR=$(mktemp -d outputs_diagnostics/aux_loc_paths.XXXXXX)
+SEEN_CKPT=outputs/csgo_1b/exp40_1_s2_both/checkpoint-6000
+THREE_CKPT=outputs/csgo_1b/exp32_3maps_U2_S2_J8/checkpoint-1800
+python scripts/probe_aux_loc_paths.py --checkpoint-dir "$SEEN_CKPT" --out "$PROBE_DIR/seen10_pilot.json" --sources 10 --noise-seeds 17 29
+python scripts/probe_aux_loc_paths.py --checkpoint-dir "$SEEN_CKPT" --out "$PROBE_DIR/seen10_128.json" --sources 128 --noise-seeds 17 --prefix-summary "$PROBE_DIR/seen10_pilot.json"
+python scripts/probe_aux_loc_paths.py --checkpoint-dir "$THREE_CKPT" --out "$PROBE_DIR/three_maps_u2.json" --sources 12 --noise-seeds 17
+```
