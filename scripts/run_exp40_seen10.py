@@ -25,8 +25,11 @@ from csgo_datasets.inference_batching import (  # noqa: E402
     positive_batch_size, validate_execution_metadata,
 )
 from scripts import aggregate_csgo_benchmark_v2_metrics as aggregates  # noqa: E402
-EXPERIMENTS = ("exp40_s2_P4", "exp40_s2_U2", "exp40_s2_both", "exp40_1_s2_both")
 U2_EXPERIMENT = "exp40_s2_U2"
+IMAGE_ONLY_U2_EXPERIMENT = "exp40_s2_U2_imageonly"
+U2_EXPERIMENTS = (U2_EXPERIMENT, IMAGE_ONLY_U2_EXPERIMENT)
+EXPERIMENTS = ("exp40_s2_P4", U2_EXPERIMENT, "exp40_s2_both", "exp40_1_s2_both",
+               IMAGE_ONLY_U2_EXPERIMENT)
 SOURCE = "outputs/csgo_1b/exp39/checkpoint-12000/model.safetensors"
 SOURCE_STEP = 12000
 SOURCE_HORIZON = 19550
@@ -49,7 +52,7 @@ NEW_SPEC = {"source": "outputs/csgo_1b/exp39/checkpoint-16000/model.safetensors"
             "source_step": 16000, "max_steps": 6000, "checkpoint_steps": (2000, 4000, 6000),
             "warmup_steps": 200, "ramp_step": 400, "save_total_limit": 3,
             "learning_rates": LR_STAGE2_1}
-EXPERIMENT_SPECS = {**dict.fromkeys(EXPERIMENTS, LEGACY_SPEC), U2_EXPERIMENT: U2_SPEC,
+EXPERIMENT_SPECS = {**dict.fromkeys(EXPERIMENTS, LEGACY_SPEC), **dict.fromkeys(U2_EXPERIMENTS, U2_SPEC),
                     "exp40_1_s2_both": NEW_SPEC}
 RECIPE_OVERRIDES = {"model_name_or_path", "pi05_pytorch_weight_path", "data_dir", "benchmark_v2_asset_manifest", "seed", "training_stop_after_step"}
 U2_TRAINING_ONLY_FIELDS = ("training_checkpoint_steps", "training_checkpoint_allow_extra_stop")
@@ -246,11 +249,14 @@ def validate_config(config: dict, *, allow_legacy_u2: bool = False) -> None:
     if config.get("alpha_loc_loss") != 4.0:
         raise ValueError("exp40 requires alpha_loc_loss=4")
     p4 = experiment in ("exp40_s2_P4", "exp40_s2_both", "exp40_1_s2_both")
-    u2 = experiment in ("exp40_s2_U2", "exp40_s2_both", "exp40_1_s2_both")
+    u2 = experiment in (*U2_EXPERIMENTS, "exp40_s2_both", "exp40_1_s2_both")
     if (config.get("is_loc_perception_loss") is not p4
         or config.get("is_loc_aux_loss") is not u2
         or config.get("is_aux_loc_combined_em_unc_loss") is not u2):
         raise ValueError("exp40 arm loss flags differ")
+    expected_mode = "image_only" if experiment == IMAGE_ONLY_U2_EXPERIMENT else "legacy"
+    if config.get("aux_loc_gradient_mode", "legacy") != expected_mode:
+        raise ValueError(f"{experiment} requires aux_loc_gradient_mode={expected_mode}")
     for enabled, stem, end in ((p4, "alpha_loc_perception", 0.05),
                                (u2, "alpha_loc_aux", 1.0)):
         steps = config.get(stem + "_schedule_steps")
@@ -609,9 +615,11 @@ def evaluation_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[s
     config["benchmark_v2_split"] = split
     config["seed"] = args.seed
     config.pop("training_stop_after_step", None)
-    if args.experiment == U2_EXPERIMENT:
+    if args.experiment in U2_EXPERIMENTS:
         for key in U2_TRAINING_ONLY_FIELDS:
             config.pop(key, None)
+    if args.experiment == IMAGE_ONLY_U2_EXPERIMENT:
+        config.pop("aux_loc_gradient_mode", None)
     for key in ("is_loc_aux_loss", "is_aux_loc_combined_em_unc_loss", "is_loc_perception_loss"):
         config[key] = False
     loc, kinds = selected_evaluation_tasks(args)

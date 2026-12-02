@@ -164,6 +164,72 @@ class Exp40RunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "evaluation requires checkpoint"):
                     RUN.evaluation_plan(args, RUN.resolve_config(args, for_training=False))
 
+    def test_image_only_u2_recipe_and_schedule_match_standard_u2(self):
+        arm = RUN.IMAGE_ONLY_U2_EXPERIMENT
+        config = self.config(arm)
+        standard = self.config(RUN.U2_EXPERIMENT)
+        RUN.validate_config(config)
+        self.assertEqual(config, dict(standard, exp40_experiment=arm,
+                                      aux_loc_gradient_mode="image_only"))
+        commands, plan, output = RUN.training_plan(self.args("train", arm), config)
+        _, standard_plan, _ = RUN.training_plan(self.args("train", RUN.U2_EXPERIMENT), standard)
+        self.assertEqual(plan["runtime"], standard_plan["runtime"])
+        self.assertEqual(plan["evaluation_steps"], standard_plan["evaluation_steps"])
+        self.assertEqual(plan["cumulative_steps"], {"2000": 14000, "4000": 16000, "7550": 19550})
+        self.assertEqual(config["training_stop_after_step"], 2000)
+        self.assertNotEqual(plan["fingerprint"], standard_plan["fingerprint"])
+        self.assertEqual(output.name, arm)
+        self.assertTrue(option(commands[0], "--csgo_config").endswith(f"{arm}/resolved_config.yaml"))
+        with self.assertRaisesRegex(ValueError, "aux_loc_gradient_mode"):
+            RUN.validate_config(dict(config, aux_loc_gradient_mode="legacy"))
+        with self.assertRaisesRegex(ValueError, "aux_loc_gradient_mode"):
+            RUN.validate_config(dict(standard, aux_loc_gradient_mode="image_only"))
+
+    def test_image_only_u2_custom_resume_and_evaluation(self):
+        arm = RUN.IMAGE_ONLY_U2_EXPERIMENT
+        checkpoint, config, previous = self.managed(arm, 2750)
+        args = self.args("train", arm, "--resume", "--stop-after-step", "4321")
+        resumed = RUN.resolve_config(args, for_training=True)
+        RUN.validate_config(resumed)
+        _, plan, _ = RUN.training_plan(args, resumed)
+        self.assertEqual(resumed["training_stop_after_step"], 4321)
+        self.assertEqual(plan["resume_checkpoint"], RUN.relative(checkpoint))
+        self.assertEqual(plan["fingerprint"], previous["fingerprint"])
+
+        for step in (4000, "final"):
+            for split, kinds in (("validation", ("seen_validation",)),
+                                 ("test", ("seen_discrete_test", "seen_continuous"))):
+                with self.subTest(step=step, split=split):
+                    checkpoint_step = 7550 if step == "final" else step
+                    flags = ("--checkpoint-step", str(step), "--split", split)
+                    args = self.args("infer", arm, *flags)
+                    commands, path, evaluation = RUN.evaluation_plan(args, config)
+                    self.assertEqual([option(c, "--benchmark_v2_split") for c in commands[1:]], list(kinds))
+                    self.assertIn(f"{arm}/checkpoint-{checkpoint_step}/{split}", str(path))
+                    self.assertEqual(option(commands[0], "--test-loc-batch-size"), "32")
+                    self.assertTrue(all(option(c, "--test-gen-batch-size") == "16" for c in commands[1:]))
+                    self.assertFalse(evaluation["is_loc_aux_loss"])
+                    self.assertFalse(evaluation["is_aux_loc_combined_em_unc_loss"])
+                    self.assertNotIn("aux_loc_gradient_mode", evaluation)
+                    self.assertTrue(all("aux_loc_gradient_mode" not in snapshot for snapshot in
+                                        RUN.evaluation_snapshots(args, path, evaluation).values()))
+                    metrics, _, _ = RUN.evaluation_plan(self.args("metrics", arm, *flags), config)
+                    self.assertEqual(len(metrics), len(kinds) * (len(RUN.MAPS) + 1))
+
+        args = self.args("infer", arm, "--checkpoint-step", "2750")
+        with self.assertRaisesRegex(ValueError, "evaluation requires checkpoint"):
+            RUN.evaluation_plan(args, config)
+        saved = checkpoint.parent / "resolved_config.yaml"
+        saved.write_text(yaml.safe_dump(self.config(RUN.U2_EXPERIMENT)))
+        with self.assertRaisesRegex(ValueError, "belongs to another exp40 arm"):
+            RUN.resolve_config(self.args("train", arm, "--resume"), for_training=True)
+        saved.write_text(yaml.safe_dump(config))
+        _, _, standard_plan = self.managed(RUN.U2_EXPERIMENT, 2750)
+        (checkpoint.parent / "experiment_plan.json").write_text(json.dumps(standard_plan))
+        args = self.args("train", arm, "--resume")
+        with self.assertRaisesRegex(ValueError, "Resume recipe or runtime changed"):
+            RUN.training_plan(args, RUN.resolve_config(args, for_training=True))
+
     def test_u2_legacy_run_can_resume_and_reuse_evaluation_snapshot(self):
         arm = RUN.U2_EXPERIMENT
         checkpoint, config, plan = self.managed(arm, 4000)

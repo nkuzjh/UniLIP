@@ -1,5 +1,27 @@
 # CSGO Benchmark v2：exp39 αloc=2 与 exp40 Seen-10 Stage 2 消融
 
+**2026-12-02 对照口径。** 累计约 19550 步的无辅助联合对照采用单阶段 `exp39@19550`（主 αloc=4）。loc-only、gen-only 和两阶段方法按实际累计步数比较，允许使用各自的学习率和 scheduler。两阶段的模型初始化及优化器重置按各实验记录，差值反映整条训练路线的效果。此前提出的 `exp39@12000` 无辅助 Stage 2 对照已从后续训练计划中移除。检验 aux-loc 反传路径时，直接对照为相同来源和相同调度的标准 `exp40_s2_U2`。[同预算最终 test 表](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) · [已有权重的梯度实测](CSGO_BENCHMARK_V2_GRADIENT_DIAGNOSTICS.md#aux-loc-paths-20261202)
+
+<a id="exp40-s2-u2-imageonly"></a>
+
+## 2026-12-03　exp40_s2_U2_imageonly 梯度路由消融
+
+本组与 `exp40_s2_U2` 直接配对。模型根据 radar、pose 和指令生成两张候选 FPV，内部定位评价器根据候选图打分。标准 U2 允许这个损失同时通过生成图像和评价器本身更新共享参数。`aux_loc_gradient_mode: image_only` 仅保留前一条路径，用于检验让生成器承担辅助定位误差的效果。跨路线的无辅助对照为 `exp39@19550`。[实验配置](csgo_configs/exp40_s2_U2_imageonly.yaml) · [可执行命令](record.md#exp40-s2-u2-imageonly)
+
+两个候选沿用标准 U2 的 flow 采样、共享定位噪声、EM 责任权重和不确定性权重。对每张候选的同值像素副本求原 U 的像素梯度，再将它作为常量接回生成图。前向保留原 U 标量，外层训练损失施加一次调度权重 λ。普通定位主损失和生成主损失仍各自求导。[模型实现](unilip/model/language_model/unified_unilip.py) · [训练入口](train_csgo.py)
+
+| 设置 | 取值 |
+|---|---|
+| Stage 2 | 严格加载 `exp39@12000` 模型权重，新建 optimizer、scheduler 和 RNG，续训 7550 步 |
+| 目标 | `Lgen + 4 × Lloc + λ × U`，perception 关闭，λ 在 local 0～503 从 0 升至 1 |
+| U2 | 两候选，candidate_tau=1，unc_tau=1，最小不确定性权重 0.05，时间权重 exp_sigma，系数 5 |
+| 优化 | 源 batch 128，seed 42，AdamW，基础及 LoRA 峰值 LR 2e-5，action connector／norm／projector 峰值 LR 1e-4。warmup 252 步，余弦衰减至峰值的 0.1 |
+| 保存与评测 | local 2000／4000／7550 保存，可在自定义步数额外保存并恢复。4000／7550 分别做 validation 定位和离散生成，以及 test 定位、离散和连续生成。推理 batch 为定位 32、生成 16 |
+
+**实现验收。** 在已有 Seen-10 `exp40_1_s2_both@6000` 上保留该 checkpoint 的原始损失权重，固定同一条 `seen_train` 样本（index 337）与随机种子 17，分别执行两种反传模式。确定性 FP32 下两组的前向 U 均为 1.63275945×10⁻⁵，两候选的 EM 与不确定性权重一致。共享 LLM 上，新 U 梯度相对于标准模式独立测得的图像路径相对误差为 0，两项主损失各自的共享梯度相对误差也为 0。截断图像路径后测得的评价器直接梯度范数从 7.65674×10⁻⁴ 变为 0。两种模式下，273 个定位私有张量来自 U 的非零梯度数均为 0。真实 BF16 和 gradient checkpointing 下执行两个微批次的普通反向累积，全部已产生的梯度为有限值，336 个共享 LoRA 张量有非零梯度。[本机配对验收摘要](outputs_diagnostics/aux_loc_imageonly_acceptance_20261203/summary.json) · [CPU 回归](tests/test_aux_loc_image_only.py)
+
+实际加载本组 YAML 与 `exp39@12000` 后，在单 GPU 的 DeepSpeed ZeRO-0、BF16 和 gradient checkpointing 下，将调度设在 local250（λ=0.497018），以 microbatch 1、GAS 128 连续执行两次 `engine.backward`。每次的 1152 个参数梯度及其 FP32 累积缓冲区均为有限值，`global_steps=0`。本检查覆盖反传与累积，多卡通信及完整训练按正式运行记录。64 项相关 CPU 测试通过，4000／7550 × validation／test 的 8 条推理和评测路径通过只读检查。[DeepSpeed 记录](outputs_diagnostics/aux_loc_imageonly_acceptance_20261203/deepspeed.json)
+
 ## 2026-11-13：设计与实验定位
 
 首批四个独立实验是从原始模型开始的 `exp39_consloc2`，以及从同一 `exp39@12000` 模型开始的 `exp40_s2_P4`、`exp40_s2_U2`、`exp40_s2_both`。用户已确认 `consloc2` 指**主定位损失 `alpha_loc_loss=2`**，不是辅助定位损失；该 Stage 1 实验的全部辅助目标仍关闭。原三个 exp40 的主定位权重保持 **4**，不使用新 α2 实验作为来源。随后批准新增从`exp39@16000`开始的`exp40_1_s2_both`，其6000步、更高学习率的独立设置见[新增方案](#exp40-1-s2-both-20261113)。
@@ -15,6 +37,7 @@
 | `exp39_consloc2` | 原始UniLIP-1B＋π0.5；不加载exp39 | 2 | — | 关闭 | 关闭 | Stage 1 19550 | 19550 |
 | `exp40_s2_P4` | `exp39/checkpoint-12000/model.safetensors` | 4 | 4 | 0.05／false | 关闭 | Stage 2 7550 | 12000＋7550＝19550 |
 | `exp40_s2_U2` | 同一exp39@12000 | 4 | 4 | 关闭 | 1／1 | Stage 2 7550 | 12000＋7550＝19550 |
+| `exp40_s2_U2_imageonly` | 同一exp39@12000 | 4 | 4 | 关闭 | 1／1，仅经生成图像回传 | Stage 2 7550 | 12000＋7550＝19550 |
 | `exp40_s2_both` | 同一exp39@12000 | 4 | 4 | 0.05／false | 1／1 | Stage 2 7550 | 12000＋7550＝19550 |
 | `exp40_1_s2_both` | `exp39/checkpoint-16000/model.safetensors` | 4 | 4 | 0.05／false | 1／1 | Stage 2 6000 | **16000＋6000＝22000** |
 
@@ -68,15 +91,44 @@ Stage 2缩放沿用既有两阶段关系：以6000步版本的warmup200、ramp40
 
 ## 实验进度与结果记录
 
-下表记录截至2026-11-19的本机同步状态。定位与生成的推理 batch 分别为32和16，seed均为42。当前实测指标和来源见[同步结果](#exp39-consloc2-results-20261119)。
+下表记录截至2026-12-01的本机同步状态，12月3日补入待运行的 image-only U2。已登记结果均为 Seen-10 十图等权宏平均，seed42，定位推理 batch32、生成推理 batch16。test 定位和离散各20000条，连续12800帧，validation 定位和离散各5000条。
 
 | 实验 | 训练状态 | 保存节点 | validation节点 | test节点 | 结果 |
 |---|---|---|---|---|---|
+| `exp39`（主 αloc=4） | 19550/19550，epoch50 | 本机有12000／16000／19550权重和状态 | 本机未见摘要 | 16000／19550三项均已同步 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
 | `exp39_consloc2` | 19550/19550，epoch50 | 本机有16000／19550权重和状态，keep2 | 两节点定位／离散均已同步 | 两节点三项均已同步 | [十份实测摘要](#exp39-consloc2-results-20261119) |
-| `exp40_s2_P4` | 本机未见训练产物 | 计划local4000／7550 | 两节点摘要未见 | 两节点摘要未见 | — |
+| `exp39_consloc12` | 19550/19550，epoch50 | 本机有16000／19550权重和状态 | 本机未见摘要 | 16000／19550三项均已同步 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
+| `exp40_s2_P4` | local7550/7550，累计19550 | 本机有local4000／7550权重和状态 | 本机未见摘要 | 两节点三项均已同步 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
 | `exp40_s2_U2` | 本机未见训练产物 | 计划local2000／4000／7550及自定义暂停点 | 两节点摘要未见 | 两节点摘要未见 | — |
-| `exp40_s2_both` | 本机未见训练产物 | 计划local4000／7550 | 两节点摘要未见 | 两节点摘要未见 | — |
-| `exp40_1_s2_both` | 本机local2000/6000，累计18000 | 本机有local2000，计划local4000／6000 | 11-18远端截图显示2000两项完成，本机摘要未见 | 2000三项已同步。4000／6000摘要未见 | [2000 test](#exp40-1-s2-both-test-2000-20261119) |
+| `exp40_s2_U2_imageonly` | 待手动启动 | local2000／4000／7550及自定义暂停点 | 计划4000／7550，定位和离散生成 | 计划4000／7550，三项 | [运行命令](record.md#exp40-s2-u2-imageonly) |
+| `exp40_s2_both` | 评测绑定local4000／7550，累计16000／19550 | 本机未见权重和 Trainer 状态 | 本机未见摘要 | local4000三项已同步。local7550定位已同步，生成待指标摘要 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
+| `exp40_1_s2_both` | local6000/6000，累计22000 | 本机有local2000／4000／6000权重和状态 | local2000定位／离散均已同步，4000／6000未见摘要 | 三节点三项均已同步 | [18000／20000／22000步](#exp40-1-s2-both-results-20261201) |
+
+已按 checkpoint、split、seed、推理 batch、评测样本数及十图逐图指标复核，每份已登记生成摘要的评测覆盖率为100%。`exp40_s2_both` 的 local7550 本机可见两项生成推理 manifest 和预测图片，逐图评测 JSON 及汇总摘要待同步。P4 与额外预算 both 组的训练计划绑定不同的 Stage 1 checkpoint，均使用两卡×micro4×GAS16。[P4 训练计划](outputs/csgo_1b/exp40_s2_P4/experiment_plan.json)、[额外预算 both 训练计划](outputs/csgo_1b/exp40_1_s2_both/experiment_plan.json)
+
+<a id="exp39-exp40-test-overview"></a>
+
+### Seen-10 test 结果简表
+
+指标为十图等权宏平均，定位／生成推理 batch 为 32／16，seed 为 42。`exp40_1_s2_both` 从 `exp39@16000` 续训，local4000 和 local6000 分别对应累计 **20000** 和 **22000** 步。表中的“—”表示该项评测摘要待同步。
+
+| 实验 | Checkpoint step | 累计步数 | XY↓ | Z↓ | Pitch↓ | Yaw↓ | 离散 PSNR↑ | 离散 LPIPS↓ | 离散 FID↓ | 连续 FVD↓ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `exp39` | 16000 | 16000 | 49.459 | 3.072 | 2.883 | 26.914 | 13.708 | 0.626 | 35.956 | 959.891 |
+| `exp39_consloc2` | 16000 | 16000 | 116.252 | 5.831 | 3.416 | 49.567 | 14.066 | 0.611 | 36.283 | 888.619 |
+| `exp39_consloc12` | 16000 | 16000 | 102.510 | 5.451 | 3.074 | 43.329 | 13.799 | 0.621 | 35.719 | 915.466 |
+| `exp40_s2_P4` | local4000 | 16000 | 48.188 | 3.093 | 3.149 | 26.848 | 13.710 | 0.626 | 36.319 | 933.683 |
+| `exp40_s2_both` | local4000 | 16000 | 50.861 | 3.072 | 3.111 | 26.913 | 13.691 | 0.625 | 36.308 | 959.078 |
+| `exp40_1_s2_both` | local2000 | 18000 | 49.388 | 3.368 | 3.028 | 26.865 | 13.593 | 0.624 | 37.657 | 963.824 |
+| `exp39` | 19550 | 19550 | 47.050 | 2.863 | 2.713 | 26.119 | 13.839 | 0.621 | 35.400 | 921.205 |
+| `exp39_consloc2` | 19550 | 19550 | 105.651 | 5.415 | 3.096 | 46.347 | 14.189 | 0.604 | 35.227 | 865.734 |
+| `exp39_consloc12` | 19550 | 19550 | 95.145 | 5.157 | 3.132 | 41.284 | 13.926 | 0.614 | 35.530 | 879.816 |
+| `exp40_s2_P4` | local7550 | 19550 | 46.769 | 2.876 | 2.736 | 26.079 | 13.745 | 0.623 | 35.659 | 921.985 |
+| `exp40_s2_both` | local7550 | 19550 | 46.290 | 2.853 | 2.774 | 26.258 | — | — | — | — |
+| `exp40_1_s2_both` | local4000 | 20000 | 47.051 | 3.015 | 2.630 | 26.182 | 13.839 | 0.618 | 35.686 | 917.087 |
+| `exp40_1_s2_both` | local6000 | 22000 | 44.603 | 2.806 | 2.818 | 25.153 | 13.868 | 0.617 | 35.611 | 914.048 |
+
+完整指标与源 JSON 见各节点明细。累计 16000 步表包含相同步数和推理批量的单任务结果，最终对照表也记录了单任务路线的 19500 与 25500 步结果及推理批量。[16000 步明细](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)、[final 明细](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112)、[exp40_1_s2_both 三节点明细](#exp40-1-s2-both-results-20261201)
 
 ### 实现验收（2026-11-13）
 
@@ -186,25 +238,47 @@ Stage 2缩放沿用既有两阶段关系：以6000步版本的warmup200、ramp40
 
 <a id="exp40-1-s2-both-test-2000-20261119"></a>
 
-## 2026-11-19：exp40_1_s2_both local2000 test
+<a id="exp40-1-s2-both-results-20261201"></a>
 
-本机同步了 Stage 2 local2000、累计18000步的 checkpoint、状态及三项 test 摘要。计划绑定 `exp39@16000`，主 αloc=4，P4＋U2，实际两卡×micro4×GAS16，有效基础 batch128。test 定位／生成推理 batch32／16、seed42。三项均覆盖十图，已逐图复核。来源见[训练计划](outputs/csgo_1b/exp40_1_s2_both/experiment_plan.json)及[Trainer 状态](outputs/csgo_1b/exp40_1_s2_both/checkpoint-2000/trainer_state.json)。
+## 2026-12-01：exp40_1_s2_both 同步结果
 
-| 任务 | 样本数 | XY↓ | Z↓ | Pitch↓ | Yaw↓ | 摘要 |
+Stage 2 从 `exp39@16000` 加载模型，主 αloc=4，启用 P4＋U2，实际两卡×micro4×GAS16，有效基础 batch128。本机已同步 local2000／4000／6000 的模型和 Trainer 状态，最终训练步数为 6000/6000。累计步数为 18000／20000／22000，本节单列该训练预算。[训练计划](outputs/csgo_1b/exp40_1_s2_both/experiment_plan.json)、[最终 Trainer 状态](outputs/csgo_1b/exp40_1_s2_both/checkpoint-6000/trainer_state.json)
+
+### Test 定位
+
+| Stage 2 checkpoint | 累计步数 | XY↓ | Z↓ | Pitch↓ | Yaw↓ | 摘要 |
 |---|---:|---:|---:|---:|---:|---|
-| 定位 | 20000 | 49.388 | 3.368 | 3.028 | 26.865 | [JSON](outputs_loc/benchmark_v2/exp40_1_s2_both/checkpoint-2000/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) |
+| 2000 | 18000 | 49.388 | 3.368 | 3.028 | 26.865 | [JSON](outputs_loc/benchmark_v2/exp40_1_s2_both/checkpoint-2000/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) |
+| 4000 | 20000 | 47.051 | 3.015 | 2.630 | 26.182 | [JSON](outputs_loc/benchmark_v2/exp40_1_s2_both/checkpoint-4000/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) |
+| 6000（final） | 22000 | 44.603 | 2.806 | 2.818 | 25.153 | [JSON](outputs_loc/benchmark_v2/exp40_1_s2_both/checkpoint-6000/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) |
 
-| 任务 | 样本数 | PSNR↑ | SSIM↑ | LPIPS↓ | Boundary_F1↑ | FID↓ | 摘要 |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| 离散生成 | 20000 | 13.593 | 0.404 | 0.624 | 0.510 | 37.657 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-2000/test/seed_42/infer_bs16/discrete/summary.json) |
+### Test 离散生成
 
-| 任务 | 帧数 | PSNR↑ | SSIM↑ | LPIPS↓ | Boundary_F1↑ | TWE↓ | TDE↓ | OFE↓ | FVD↓ | 摘要 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 连续生成 | 12800 | 13.867 | 0.407 | 0.611 | 0.521 | 37.455 | 43.531 | 17.496 | 963.824 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-2000/test/seed_42/infer_bs16/continuous/summary.json) |
+| Stage 2 checkpoint | 累计步数 | PSNR↑ | SSIM↑ | LPIPS↓ | Boundary_F1↑ | FID↓ | 摘要 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 2000 | 18000 | 13.593 | 0.404 | 0.624 | 0.510 | 37.657 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-2000/test/seed_42/infer_bs16/discrete/summary.json) |
+| 4000 | 20000 | 13.839 | 0.411 | 0.618 | 0.514 | 35.686 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-4000/test/seed_42/infer_bs16/discrete/summary.json) |
+| 6000（final） | 22000 | 13.868 | 0.410 | 0.617 | 0.515 | 35.611 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-6000/test/seed_42/infer_bs16/discrete/summary.json) |
+
+### Test 连续生成
+
+| Stage 2 checkpoint | 累计步数 | PSNR↑ | SSIM↑ | LPIPS↓ | Boundary_F1↑ | TWE↓ | TDE↓ | OFE↓ | FVD↓ | 摘要 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 2000 | 18000 | 13.867 | 0.407 | 0.611 | 0.521 | 37.455 | 43.531 | 17.496 | 963.824 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-2000/test/seed_42/infer_bs16/continuous/summary.json) |
+| 4000 | 20000 | 14.184 | 0.414 | 0.601 | 0.526 | 36.285 | 42.406 | 17.281 | 917.087 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-4000/test/seed_42/infer_bs16/continuous/summary.json) |
+| 6000（final） | 22000 | 14.187 | 0.413 | 0.601 | 0.526 | 36.551 | 42.631 | 17.365 | 914.048 | [JSON](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-6000/test/seed_42/infer_bs16/continuous/summary.json) |
+
+### Validation（local2000，累计18000）
+
+| XY↓ | Z↓ | Pitch↓ | Yaw↓ | PSNR↑ | SSIM↑ | LPIPS↓ | Boundary_F1↑ | FID↓ | 摘要 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 41.634 | 3.092 | 2.970 | 21.901 | 13.865 | 0.415 | 0.612 | 0.515 | 64.731 | [定位](outputs_loc/benchmark_v2/exp40_1_s2_both/checkpoint-2000/validation/seed_42/infer_bs32/benchmark_csgo_v2_loc.json)／[离散生成](outputs_eval/benchmark_v2/exp40_1_s2_both/checkpoint-2000/validation/seed_42/infer_bs16/discrete/summary.json) |
 
 <a id="exp38-exp39-exp40-analysis-20261119"></a>
 
-## 2026-11-19：exp38／exp39／exp40 分析
+## 2026-11-19：exp38／exp39／exp40 分析（历史快照）
+
+12月1日新增同步结果见[当前分析](#exp39-exp40-analysis-20261201)。
 
 **exp39 的 αloc=4 仍是当前最均衡的无辅助联合基座。** 同为累计16000步、定位／生成 batch32／16 时，α4 的四项定位宏平均均优于 α2、α8（`exp37`）和 α12。相对 α8，α4 还改善了离散五项和连续六项。α2 的 XY 为116.252，α4 为49.459，误差增加135.05%。Z 和 Yaw 分别增加89.79%和84.17%，三项在十图均变差。到19550步，α2 的 validation XY 从105.445降至94.558，test XY 从116.252降至105.651，四个定位误差在两个 split 上均继续下降。同期 α4 的 test XY 已为47.050，α2 仍高124.55%。α12 的 final XY 为95.145，同样远高于 α4。α8 的 final 为历史 batch1，四种权重共同比较以16000步为准。
 
@@ -217,3 +291,12 @@ Stage 2缩放沿用既有两阶段关系：以6000步版本的warmup200、ramp40
 **exp40_1_s2_both 的已测2000步暂未表现出跨任务的净改善。** 对其实际起点 `exp39@16000`，XY（49.459→49.388）与 Yaw（26.914→26.865）变化很小，Z 从3.072升至3.368（+9.63%，十图均变差），Pitch 从2.883升至3.028。离散和连续的 LPIPS 及边界 F1 略有改善，离散 FID 从35.956升至37.657，连续 FVD 从959.891升至963.824。已经完成的 `exp39@19550` 在这17项指标均更好，但二者预算相差1550步。此对照反映从 α4 基座继续训练2000步后的整体变化，涉及重新设置学习率、重建优化器及新增辅助目标。同源、同调度的无辅助 Stage 2 对照仍是判断 P4＋U2 增量所需的证据。原三组 `exp40_s2_P4`、`exp40_s2_U2`、`exp40_s2_both` 暂无本机结果摘要，三种辅助配置当前无法排序。
 
 后续先同步 `exp40_1_s2_both` 的 local2000 validation，已有续训按既定4000／6000节点观察，报告累计20000／22000步。若重点是论文的约19550步对照，优先做从 `exp39@12000` 起步的 `exp40_s2_both` 与同源同调度的无辅助联合续训，按local4000／7550成对评测。后续超参筛选依据 validation，test 按预定节点汇报。
+
+<a id="exp39-exp40-analysis-20261201"></a>
+
+## 2026-12-01：exp39／exp40 结果分析
+
+- **exp39 的主定位权重 αloc=4 仍最均衡。** 在19550步的 Stage 1 三组同口径对照中，αloc=4 的四项定位误差最低。αloc=2 的 FVD 从921.205降至865.734，XY 误差从47.050升至105.651。αloc=12 的 FVD 为879.816，XY 误差为95.145。[Stage 1 final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112)
+- **P4 的中间节点收益在终点缩小。** 同为累计16000步，P4 相对单阶段 exp39 的 XY 误差从49.459降至48.188，FVD 从959.891降至933.683，Pitch 误差从2.883升至3.149。到累计19550步，XY 仍略低（46.769 对47.050），离散和连续生成的13项指标均略逊于 exp39，FVD 为921.985 对921.205。这组对照反映完整训练路线的差异，辅助损失的独立效果需与同源同调度的无辅助 Stage 2 匹配。[累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)、[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112)
+- **同预算 both 的定位表现随续训改善。** 从 `exp39@12000` 起步的两组在累计16000步使用相同的推理口径。both 的 XY 和 FVD 分别为50.861和959.078，P4 为48.188和933.683。累计19550步时，both 的 XY 低于 P4 与 exp39（46.290 对46.769／47.050），Pitch 和 Yaw 则较高。该组 final 生成摘要和独立 U2 的结果仍待同步，当前证据只覆盖上述节点和任务。[同预算 test 对照](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112)
+- **从 exp39@16000 起步的 both 在累计22000步达到 XY 44.603、FVD 914.048。** 相较本组累计20000步，XY 从47.051下降，FVD 从917.087下降，Pitch 误差和三项时序误差上升。与 `exp39@19550` 相比，XY、Yaw、FVD 较低，离散 FID 较高（35.611 对35.400）。这一路线多2450次更新，并使用独立的 Stage 2 学习率设置。[额外预算 both 结果](#exp40-1-s2-both-results-20261201)
