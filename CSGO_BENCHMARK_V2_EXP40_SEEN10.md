@@ -92,9 +92,11 @@ Stage 2缩放沿用既有两阶段关系：以6000步版本的warmup200、ramp40
 ## 实验进度与结果记录
 
 下表记录截至2026-12-01的本机同步状态，12月3日补入待运行的 image-only U2。已登记结果均为 Seen-10 十图等权宏平均，seed42，定位推理 batch32、生成推理 batch16。test 定位和离散各20000条，连续12800帧，validation 定位和离散各5000条。
+下表记录截至2026-12-01的本机同步状态，12月3日补入待运行的 image-only U2。已登记结果均为 Seen-10 十图等权宏平均，seed42，定位推理 batch32、生成推理 batch16。test 定位和离散各20000条，连续12800帧，validation 定位和离散各5000条。
 
 | 实验 | 训练状态 | 保存节点 | validation节点 | test节点 | 结果 |
 |---|---|---|---|---|---|
+| `exp39`（主 αloc=4） | 19550/19550，epoch50 | 本机有12000／16000／19550权重和状态 | 本机未见摘要 | 16000／19550三项均已同步 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
 | `exp39`（主 αloc=4） | 19550/19550，epoch50 | 本机有12000／16000／19550权重和状态 | 本机未见摘要 | 16000／19550三项均已同步 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
 | `exp39_consloc2` | 19550/19550，epoch50 | 本机有16000／19550权重和状态，keep2 | 两节点定位／离散均已同步 | 两节点三项均已同步 | [十份实测摘要](#exp39-consloc2-results-20261119) |
 | `exp39_consloc12` | 19550/19550，epoch50 | 本机有16000／19550权重和状态 | 本机未见摘要 | 16000／19550三项均已同步 | [累计16000步](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-test-16000)／[final test](CSGO_BENCHMARK_V2_EXP38_SEEN10.md#exp38-exp39-final-20261112) |
