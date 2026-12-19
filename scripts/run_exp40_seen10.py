@@ -13,8 +13,10 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -28,8 +30,14 @@ from scripts import aggregate_csgo_benchmark_v2_metrics as aggregates  # noqa: E
 U2_EXPERIMENT = "exp40_s2_U2"
 IMAGE_ONLY_U2_EXPERIMENT = "exp40_s2_U2_imageonly"
 U2_EXPERIMENTS = (U2_EXPERIMENT, IMAGE_ONLY_U2_EXPERIMENT)
+U5_EXPERIMENT = "exp40_s2_U5"
+U4_EXPERIMENT = "exp40_s2_U4"
+DECAY_EXPERIMENT = "exp40_s2_U2_decay"
+FORK_STEP = 4000
+FORK_PATH = f"outputs/csgo_1b/{U2_EXPERIMENT}/checkpoint-{FORK_STEP}"
+U2_FAMILY = (*U2_EXPERIMENTS, U5_EXPERIMENT, U4_EXPERIMENT, DECAY_EXPERIMENT)
 EXPERIMENTS = ("exp40_s2_P4", U2_EXPERIMENT, "exp40_s2_both", "exp40_1_s2_both",
-               IMAGE_ONLY_U2_EXPERIMENT)
+               IMAGE_ONLY_U2_EXPERIMENT, U5_EXPERIMENT, U4_EXPERIMENT, DECAY_EXPERIMENT)
 SOURCE = "outputs/csgo_1b/exp39/checkpoint-12000/model.safetensors"
 SOURCE_STEP = 12000
 SOURCE_HORIZON = 19550
@@ -53,7 +61,9 @@ NEW_SPEC = {"source": "outputs/csgo_1b/exp39/checkpoint-16000/model.safetensors"
             "source_step": 16000, "max_steps": 6000, "checkpoint_steps": (2000, 4000, 6000),
             "warmup_steps": 200, "ramp_step": 400, "save_total_limit": 3,
             "learning_rates": LR_STAGE2_1}
-EXPERIMENT_SPECS = {**dict.fromkeys(EXPERIMENTS, LEGACY_SPEC), **dict.fromkeys(U2_EXPERIMENTS, U2_SPEC),
+EXPERIMENT_SPECS = {**dict.fromkeys(EXPERIMENTS, LEGACY_SPEC), **dict.fromkeys(U2_FAMILY, U2_SPEC),
+                    DECAY_EXPERIMENT: {**U2_SPEC, "checkpoint_steps": (FORK_STEP, 6000, MAX_STEPS),
+                                       "first_stop": 6000},
                     "exp40_1_s2_both": NEW_SPEC}
 RECIPE_OVERRIDES = {"model_name_or_path", "pi05_pytorch_weight_path", "data_dir", "benchmark_v2_asset_manifest", "seed", "training_stop_after_step"}
 U2_TRAINING_ONLY_FIELDS = ("training_checkpoint_steps", "training_checkpoint_allow_extra_stop")
@@ -191,7 +201,7 @@ def resolve_config(args: argparse.Namespace, *, for_training: bool) -> dict:
             config["training_checkpoint_allow_extra_stop"] = True
         config["seed"] = args.seed
         if not args.resume and args.stop_after_step is None:
-            config["training_stop_after_step"] = spec["checkpoint_steps"][0]
+            config["training_stop_after_step"] = spec.get("first_stop", spec["checkpoint_steps"][0])
         if args.resume and args.stop_after_step is None and spec.get("allow_extra_stop"):
             config.pop("training_stop_after_step", None)
         if args.stop_after_step is not None:
@@ -248,6 +258,11 @@ def validate_config(config: dict, *, allow_legacy_u2: bool = False) -> None:
     stop = config.get("training_stop_after_step")
     if stop is not None and not valid_stop_step(spec, stop):
         raise ValueError("Invalid exp40 stop step")
+    if experiment == DECAY_EXPERIMENT:
+        if config.get("training_fork_checkpoint") != FORK_PATH:
+            raise ValueError("Decay requires the standard U2 local4000 full checkpoint")
+        if stop is not None and stop <= FORK_STEP:
+            raise ValueError("Decay --stop-after-step must be 0 or 4001..7550")
     for key, value in spec["learning_rates"].items():
         if config.get(key) != value:
             raise ValueError(f"Stage 2 {key} changed")
@@ -258,7 +273,7 @@ def validate_config(config: dict, *, allow_legacy_u2: bool = False) -> None:
     if config.get("alpha_loc_loss") != 4.0:
         raise ValueError("exp40 requires alpha_loc_loss=4")
     p4 = experiment in ("exp40_s2_P4", "exp40_s2_both", "exp40_1_s2_both")
-    u2 = experiment in (*U2_EXPERIMENTS, "exp40_s2_both", "exp40_1_s2_both")
+    u2 = experiment in (*U2_FAMILY, "exp40_s2_both", "exp40_1_s2_both")
     if (config.get("is_loc_perception_loss") is not p4
         or config.get("is_loc_aux_loss") is not u2
         or config.get("is_aux_loc_combined_em_unc_loss") is not u2):
@@ -267,20 +282,25 @@ def validate_config(config: dict, *, allow_legacy_u2: bool = False) -> None:
     if config.get("aux_loc_gradient_mode", "legacy") != expected_mode:
         raise ValueError(f"{experiment} requires aux_loc_gradient_mode={expected_mode}")
     for enabled, stem, end in ((p4, "alpha_loc_perception", 0.05),
-                               (u2, "alpha_loc_aux", 1.0)):
+                               (u2, "alpha_loc_aux", 0.5 if experiment == U5_EXPERIMENT else 1.0)):
         steps = config.get(stem + "_schedule_steps")
         values = config.get(stem + "_schedule_values")
         if config.get(stem + "_loss") != 0.0:
             raise ValueError(f"{stem} initial weight must be zero")
-        if enabled and (steps != [0, spec["ramp_step"]] or values != [0.0, end]):
-            raise ValueError(f"{stem} must ramp through local step {spec['ramp_step']}")
+        knots, weights = [0, spec["ramp_step"]], [0.0, end]
+        if experiment == DECAY_EXPERIMENT and stem == "alpha_loc_aux":
+            knots.extend([FORK_STEP, MAX_STEPS])
+            weights.extend([1.0, 0.5])
+        if enabled and (steps != knots or values != weights):
+            raise ValueError(f"{stem} requires {knots} -> {weights}")
         if not enabled and (steps is not None or values is not None):
             raise ValueError(f"{stem} schedule must be absent when disabled")
     if p4 and config.get("loc_perception_use_attention_weight") is not False:
         raise ValueError("P4 attention must be disabled")
+    tau = 0.001 if experiment == U4_EXPERIMENT else 1.0
     if u2 and (config.get("aux_loc_combined_num_samples") != 2
-               or config.get("aux_loc_combined_candidate_tau") != 1.0):
-        raise ValueError("U2 requires two candidates and tau=1")
+               or config.get("aux_loc_combined_candidate_tau") != tau):
+        raise ValueError(f"{experiment} requires two candidates and tau={tau}")
 
 
 def fingerprint(config: dict, runtime: dict) -> str:
@@ -381,6 +401,11 @@ def check_resume(out: Path, identity: str, resume: bool) -> tuple[Path | None, d
     source = plan.get("source_checkpoint")
     if not valid_source_record(source, out.name):
         raise ValueError("Resume plan lacks pinned source provenance")
+    if out.name == DECAY_EXPERIMENT:
+        validate_fork_record(plan)
+        if min(present_steps) < FORK_STEP:
+            raise ValueError("Unexpected checkpoint before U2 fork")
+        check_decay_state(checkpoint, plan["runtime"])
     check_sibling_source(out.name, source)
     return checkpoint, plan
 
@@ -439,6 +464,11 @@ def training_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[str
                     evaluation_steps={"validation": eval_steps, "test": eval_steps},
                     cumulative_steps={str(step): spec["source_step"] + step for step in spec["checkpoint_steps"]},
                     dataset_counts=dict(EXPECTED_COUNTS))
+    if args.experiment == DECAY_EXPERIMENT:
+        if previous:
+            metadata["fork_checkpoint"] = previous["fork_checkpoint"]
+        else:
+            metadata["resume_checkpoint"] = relative(out / f"checkpoint-{FORK_STEP}")
     return [cmd], metadata, out
 
 
@@ -519,6 +549,98 @@ def preflight_stage2_source(config: dict) -> dict:
               "source_plan": relative(source_out / "experiment_plan.json"), **header}
     check_sibling_source(config["exp40_experiment"], result)
     return result
+
+
+def check_decay_state(checkpoint: Path, runtime: dict) -> None:
+    """A branch needs every BF16 ZeRO-0 rank, not just exported weights."""
+    step = int(checkpoint.name.removeprefix("checkpoint-"))
+    state = trainer_state(checkpoint / "trainer_state.json")
+    batch = json.loads((checkpoint / "unilip_resume_batch.json").read_text())
+    world, micro = runtime["world_size"], runtime["micro_batch"]
+    if (state["global_step"] != step or state["max_steps"] != MAX_STEPS
+            or state.get("train_batch_size") != micro
+            or batch.get("world_size") != world or batch.get("per_device_train_batch_size") != micro
+            or batch.get("gradient_accumulation_steps") != runtime["gradient_accumulation_steps"]
+            or batch.get("effective_batch_size") != runtime["source_batch"]):
+        raise ValueError(f"U2 fork Trainer step/horizon or batch layout mismatch: {checkpoint}")
+    tag = f"global_step{step}"
+    if (checkpoint / "latest").read_text().strip() != tag:
+        raise ValueError(f"Unexpected DeepSpeed tag at {checkpoint}")
+    files = ["training_args.bin", "model.safetensors", "scheduler.pt", "config.json",
+             f"{tag}/mp_rank_00_model_states.pt"]
+    for rank in range(world):
+        files.append(f"rng_state_{rank}.pth" if world > 1 else "rng_state.pth")
+        files.append(f"{tag}/bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt")
+    for filename in files:
+        path = checkpoint / filename
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"Incomplete U2 fork checkpoint: {path}")
+
+
+def preflight_u2_fork(config: dict, runtime: dict) -> tuple[dict, dict]:
+    """Check the exact local4000 parent, even when standard U2 already has a final."""
+    parent = output_dir(U2_EXPERIMENT)
+    saved = read_yaml(parent / "resolved_config.yaml")
+    plan = json.loads((parent / "experiment_plan.json").read_text())
+    if saved.get("exp40_experiment") != U2_EXPERIMENT or plan.get("experiment") != U2_EXPERIMENT:
+        raise ValueError("Decay must branch from standard U2")
+    validate_config(saved, allow_legacy_u2=True)
+    original = plan["runtime"]
+    if plan["fingerprint"] != fingerprint(saved, original):
+        raise ValueError("U2 parent fingerprint mismatch")
+    for key in ("world_size", "micro_batch", "gradient_accumulation_steps", "source_batch",
+                "seed", "max_steps", "warmup_steps", "warmup_ratio", "optimizer",
+                "adam_beta1", "adam_beta2", "adam_epsilon", "weight_decay", "max_grad_norm"):
+        if original.get(key) != runtime[key]:
+            raise ValueError(f"U2 fork must keep parent {key}={original.get(key)}")
+    for key in ("seed", "benchmark_v2_asset_manifest", "data_dir"):
+        if saved.get(key) != config.get(key):
+            raise ValueError(f"U2 fork must preserve {key}")
+    source = plan.get("source_checkpoint")
+    if not valid_source_record(source, U2_EXPERIMENT):
+        raise ValueError("U2 parent lacks pinned exp39@12000 provenance")
+    check_sibling_source(DECAY_EXPERIMENT, source)
+    checkpoint = parent / f"checkpoint-{FORK_STEP}"
+    check_decay_state(checkpoint, runtime)
+    model = json.loads((checkpoint / "config.json").read_text())
+    for key in ("alpha_loc_loss", "is_loc_aux_loss", "is_aux_loc_combined_em_unc_loss",
+                "is_loc_perception_loss", "alpha_loc_aux_schedule_steps",
+                "alpha_loc_aux_schedule_values", "aux_loc_combined_candidate_tau", "finetune_init_ckpt_path"):
+        if model.get(key) != saved[key]:
+            raise ValueError(f"U2 fork checkpoint config differs in {key}")
+    if model.get("aux_loc_gradient_mode", "legacy") != "legacy":
+        raise ValueError("Decay requires the legacy U2 gradient path")
+    weights = checkpoint / "model.safetensors"
+    tensor_header(weights)
+    return source, {"experiment": U2_EXPERIMENT, "path": relative(checkpoint), "step": FORK_STEP,
+                    "cumulative_step": SOURCE_STEP + FORK_STEP, "sha256": digest_file(weights),
+                    "parent_fingerprint": plan["fingerprint"]}
+
+
+def validate_fork_record(plan: dict) -> None:
+    fork = plan.get("fork_checkpoint")
+    if (not isinstance(fork, dict) or fork.get("experiment") != U2_EXPERIMENT
+            or fork.get("step") != FORK_STEP or fork.get("path") != FORK_PATH
+            or fork.get("cumulative_step") != SOURCE_STEP + FORK_STEP
+            or any(not isinstance(fork.get(key), str) or len(fork[key]) != 64
+                   for key in ("sha256", "parent_fingerprint"))):
+        raise ValueError("Missing or invalid standard U2@4000 fork provenance")
+
+
+def stage_u2_fork(out: Path, plan: dict) -> None:
+    """Publish a private checkpoint atomically; Trainer may rewrite its state."""
+    validate_fork_record(plan)
+    source = path_in_repo(plan["fork_checkpoint"]["path"])
+    target = out / source.name
+    if target.exists() or latest_checkpoint(out) is not None:
+        raise ValueError("Decay checkpoint already present; use --resume")
+    with tempfile.TemporaryDirectory(dir=out, prefix=".u2-fork-") as temp:
+        staged = Path(temp) / source.name
+        shutil.copytree(source, staged)
+        check_decay_state(staged, plan["runtime"])
+        if digest_file(staged / "model.safetensors") != plan["fork_checkpoint"]["sha256"]:
+            raise ValueError("Copied U2 fork weights differ from the source")
+        staged.rename(target)
 
 
 def ground_truth_dir(config: dict, map_name: str) -> str:
@@ -615,6 +737,8 @@ def evaluation_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[s
             raise ValueError("Evaluation plan identity/fingerprint differs from saved recipe")
         if not valid_source_record(plan.get("source_checkpoint"), args.experiment):
             raise ValueError("Evaluation plan lacks pinned exp39 source provenance")
+        if args.experiment == DECAY_EXPERIMENT:
+            validate_fork_record(plan)
         check_sibling_source(args.experiment, plan["source_checkpoint"])
         if not path_in_repo(checkpoint).is_file():
             raise ValueError(f"Checkpoint is absent: {checkpoint}")
@@ -631,7 +755,8 @@ def evaluation_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[s
     config["benchmark_v2_split"] = split
     config["seed"] = args.seed
     config.pop("training_stop_after_step", None)
-    if args.experiment in U2_EXPERIMENTS:
+    if args.experiment in U2_FAMILY:
+        config.pop("training_fork_checkpoint", None)
         for key in U2_TRAINING_ONLY_FIELDS:
             config.pop(key, None)
     if args.experiment == IMAGE_ONLY_U2_EXPERIMENT:
@@ -731,11 +856,20 @@ def main(argv: list[str] | None = None) -> int:
         validate_config(config, allow_legacy_u2=args.command in ("infer", "metrics"))
         if args.command == "train":
             commands, metadata, out = training_plan(args, config)
+            if not args.resume and args.experiment == DECAY_EXPERIMENT:
+                print(f"Fork full state: {FORK_PATH} -> {metadata['resume_checkpoint']} (4000/7550)")
             if args.execute and not args.resume:
-                metadata["source_checkpoint"] = preflight_stage2_source(config)
+                if args.experiment == DECAY_EXPERIMENT:
+                    metadata["source_checkpoint"], metadata["fork_checkpoint"] = preflight_u2_fork(
+                        config, metadata["runtime"])
+                else:
+                    metadata["source_checkpoint"] = preflight_stage2_source(config)
                 previous_plan = out / "experiment_plan.json"
                 if previous_plan.is_file():
-                    prior_source = json.loads(previous_plan.read_text()).get("source_checkpoint")
+                    prior = json.loads(previous_plan.read_text())
+                    if prior.get("fork_checkpoint") != metadata.get("fork_checkpoint"):
+                        raise ValueError("U2 fork changed since earlier plan")
+                    prior_source = prior.get("source_checkpoint")
                     if not isinstance(prior_source, dict) or (prior_source.get("path"), prior_source.get("sha256")) != (metadata["source_checkpoint"]["path"], metadata["source_checkpoint"]["sha256"]):
                         raise ValueError("exp40 source changed since earlier plan")
             writes = [(out / "resolved_config.yaml", yaml.safe_dump(config, sort_keys=False)),
@@ -780,6 +914,8 @@ def main(argv: list[str] | None = None) -> int:
             for path, content in writes:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
+            if args.command == "train" and args.experiment == DECAY_EXPERIMENT and not args.resume:
+                stage_u2_fork(out, metadata)
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": args.cuda_devices}
             for command in commands:
                 subprocess.run(command, cwd=ROOT, env=env, check=True)

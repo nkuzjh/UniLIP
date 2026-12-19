@@ -118,12 +118,18 @@ class AuxLocImageOnlyTests(unittest.TestCase):
             })
 
         with patch.object(model, "forward", forward):
-            standard, _ = observe(model, {}, shared_coordinate, check_freeze=True)
+            standard, diagnostics = observe(model, {}, shared_coordinate, check_freeze=True)
             model.config.aux_loc_gradient_mode = "image_only"
             image_only, _ = observe(model, {}, shared_coordinate, check_freeze=True)
         self.assertGreater(standard["direct"].norm().item(), 0.0)
         self.assertEqual(image_only["direct"].norm().item(), 0.0)
         torch.testing.assert_close(image_only["aux_loc"], standard["image"])
+        # Counterfactual EM weights must use the same two candidates and leave U unchanged.
+        (record,) = diagnostics["candidate_responsibilities"]
+        losses = torch.tensor(record["weighted_mse"])
+        self.assertEqual(record["tau"], 1.0)
+        torch.testing.assert_close(torch.tensor(record["q"]), (-losses).softmax(dim=1))
+        torch.testing.assert_close(torch.tensor(record["q_tau_0.001"]), (-losses / 0.001).softmax(dim=1))
 
     def test_combined_loss_routes_only_image_gradient_for_both_candidates(self):
         model = ToyCombinedAuxLoc()

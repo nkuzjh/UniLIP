@@ -115,7 +115,19 @@ def summarize_layers(vectors, layers):
 
 def observe(model, batch, coordinate, check_freeze):
     pixels = []
+    candidates = []
     build_candidate = model._build_aux_loc_candidate_from_flow
+    responsibility = model._compute_aux_loc_em_responsibility
+
+    def capture_responsibility(losses, tau, active_mask=None):
+        q = responsibility(losses, tau, active_mask)
+        candidates.append({
+            "weighted_mse": losses.detach().cpu().tolist(),
+            "active": active_mask.detach().cpu().tolist() if active_mask is not None else None,
+            "tau": float(tau), "q": q.detach().cpu().tolist(),
+            "q_tau_0.001": responsibility(losses, 0.001, active_mask).detach().cpu().tolist(),
+        })
+        return q
 
     def capture(**kwargs):
         image, sigma = build_candidate(**kwargs)
@@ -124,7 +136,8 @@ def observe(model, batch, coordinate, check_freeze):
         pixels.append(image)
         return image, sigma
 
-    with patch.object(model, "_build_aux_loc_candidate_from_flow", capture):
+    with patch.object(model, "_build_aux_loc_candidate_from_flow", capture), \
+            patch.object(model, "_compute_aux_loc_em_responsibility", capture_responsibility):
         losses = model(**batch, return_loss_tensors=True).loss_tensors
     if len(pixels) != 2 or not all(pixel.requires_grad for pixel in pixels):
         raise RuntimeError("Expected two differentiable aux-loc generator outputs")
@@ -187,6 +200,7 @@ def observe(model, batch, coordinate, check_freeze):
     if result["reconstruction_relative_error"] > 2e-3 or (freeze is not None and not freeze["passed"]):
         raise RuntimeError(f"Gradient split validation failed: {result}, freeze={freeze}")
     result.update(weights=weights, loss={n: float(losses[n].detach()) for n in NAMES[:4]},
+                  candidate_responsibilities=candidates,
                   candidate_pixel_vjp_norm=[float(g.norm()) for g in pixel_cotangents],
                   candidate_direct_hook_calls=cut_calls,
                   private_loc_freeze=freeze, first_checks=first_checks)

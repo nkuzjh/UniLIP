@@ -531,6 +531,8 @@ EVIDENCE_DIR=outputs_diagnostics/temporal_evidence_review_new
 
 ## 2026-12-02　用已有 checkpoint 拆分 aux-loc 的共享梯度
 
+**2026-12-19 补充。** 两组 Seen-10 U2 的权重和 test 结果已同步，见[同配方反传路径消融](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-u2-results-20261219)。本节保留当时的额外预算 both 和三图 U2 诊断，标准 Seen-10 U2 的实测单列在[12月19日 P0](#exp40-u2-p0-20261219)。
+
 12 月 3 日已用同一 checkpoint 配对验收 `legacy` 和 `image_only`。仅经生成图像回传时，测得的评价器直接共享梯度为零，两个主损失的共享梯度与标准模式一致。[新模式的实现与数值验收](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-s2-u2-imageonly)
 
 Seen-10 使用本机可严格加载的 `exp40_1_s2_both@6000`（`exp39@16000` 起步，累计 22000，主定位权重 4、perception 0.05、aux-loc 1）。定位和生成主梯度分别从真实主损失求得，aux-loc 两条路径仅对 U 项求导。本次在 `seen_train` 抽取配对源样本，在共享 GPU 上按 microbatch 1 前向。先在同一组每图一条的 10 个样本上比较诊断种子 17 和 29，再将种子 17 的同一前缀扩展至 128 条。固定地图与帧，诊断种子的变化仍包含 flow 采样及训练模式下的 dropout。
@@ -566,4 +568,59 @@ THREE_CKPT=outputs/csgo_1b/exp32_3maps_U2_S2_J8/checkpoint-1800
 python scripts/probe_aux_loc_paths.py --checkpoint-dir "$SEEN_CKPT" --out "$PROBE_DIR/seen10_pilot.json" --sources 10 --noise-seeds 17 29
 python scripts/probe_aux_loc_paths.py --checkpoint-dir "$SEEN_CKPT" --out "$PROBE_DIR/seen10_128.json" --sources 128 --noise-seeds 17 --prefix-summary "$PROBE_DIR/seen10_pilot.json"
 python scripts/probe_aux_loc_paths.py --checkpoint-dir "$THREE_CKPT" --out "$PROBE_DIR/three_maps_u2.json" --sources 12 --noise-seeds 17
+```
+
+<a id="exp40-u2-p0-20261219"></a>
+
+## 2026-12-19：P0，标准 exp40_s2_U2 两节点梯度实测
+
+在 gpusvr07 的共享 GPU 0 上，对 `exp40_s2_U2` 的 local4000／7550（累计 16000／19550）分别严格加载原权重。两次均使用同一组 `seen_train` 20 条源样本，每图 2 条，次序相同，抽样种子 20261202、诊断噪声种子 17。沿用上节的 FP32 确定性参考、训练模式、非重入 gradient checkpointing 和 microbatch 1。未创建 optimizer、未执行更新。实际训练为 BF16、2 卡 × micro4 × GAS16，本次窗口不等同于完整训练 batch。
+
+**度量。** 在共享 LLM 的 24 层、336 个 LoRA 张量（17,596,416 个参数）上，先对同一窗口的梯度向量取平均，再以逐层内积及范数平方之和计算下表。G、L、U 分别为生成、已乘 4 的定位和已乘 1 的 aux-loc 梯度，主梯度 M = G + L。两节点均关闭 perception。路径 p 对任务 t 的投影为 `100 × dot(p,t) / ‖t‖²`，正值代表沿该路径做小幅负梯度更新有助于该主损失一阶下降。未计入 AdamW 预条件、动量或梯度裁剪。
+
+| local | ‖G‖ | ‖L‖ | cos(G,L) | ‖U‖ | ‖图像‖ | ‖直接‖ | cos(图像,直接) | ‖U‖/‖M‖ |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4000 | 0.224291 | 0.045775 | +0.00431 | 0.014395 | 0.009543 | 0.010758 | +0.00204 | 6.283% |
+| 7550 | 0.252961 | 0.040284 | +0.00662 | 0.012073 | 0.006548 | 0.010123 | +0.00297 | 4.708% |
+
+| local | 图像→G | 直接→G | U→G | 图像→L | 直接→L | U→L | 单样本 U→G 为负 | 单样本 U→L 为负 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4000 | +0.1824% | −0.0229% | +0.1594% | −0.0453% | +0.9982% | +0.9528% | 10/20 | 8/20 |
+| 7550 | +0.0990% | −0.0050% | +0.0940% | +0.0743% | +0.5660% | +0.6403% | 10/20 | 10/20 |
+
+**解释与敏感性。** 两个窗口的主梯度接近正交，U 对两项主损失的净投影均为正。评价器直接路径对生成有小幅负投影，却贡献了主要的定位正投影，支持保留标准 `legacy`。仅看每图第一条的 10 样本前缀，U→G 为 +0.1692%／+0.1004%，U→L 为 +0.5290%／+0.7311%，方向一致，但 ‖U‖/‖M‖ 只有 1.496%／1.418%。各窗口最大的两条样本占逐条 U 范数平方之和的 93.1%／86.6%。大梯度样本影响明显，两个时点不能证明整个后半程持续冲突或始终协同，也不能从范数比直接推出权重最优值。
+
+### 同一候选对重算 EM 温度
+
+探针在 U2 的原始前向中记录两项 `weighted_mse`、有效掩码和实际 q，额外用同一函数将候选温度设为 0.001 重算 q，模型反传仍使用原温度 1。两项误差已含各自的 `exp(−5σ)` 时间权重，q 更集中不保证 FPV 的几何质量更好。以下每个窗口 20 对候选均有效，Δ 为两候选加权误差之差的绝对值。
+
+| local | Δ 中位数 | Δ P90 | τ=1 平均 max(q) | τ=0.001 平均 max(q) | τ=0.001 中位数 | τ=0.001 P90 | τ=0.001 ≥0.95 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4000 | 0.000207 | 0.001310 | 0.500216 | 0.611767 | 0.551456 | 0.785165 | 1/20 |
+| 7550 | 0.000213 | 0.001814 | 0.500268 | 0.613950 | 0.553076 | 0.829722 | 2/20 |
+
+**大梯度样本。** 两个窗口中，逐样本 ‖U‖ 最大的两帧相同。下表每格按 local4000／7550 排列。占比的分母是各样本 ‖U‖² 之和，未包含跨样本内积。投影按单条样本自身的主梯度归一化，不能直接相加来还原窗口均值的投影。
+
+| 训练帧 | ‖U‖² 占比 | 单样本 U→G | 单样本 U→L | 重算 τ=0.001 的 max(q) |
+|---|---:|---:|---:|---:|
+| cs_agency · file_num198_frame_631 | 56.32%／11.63% | +0.38%／+0.94% | −13.35%／−26.84% | 0.87973／0.99332 |
+| de_train · file_num134_frame_947 | 36.74%／74.97% | −0.49%／−0.52% | +39.38%／+137.24% | 0.99993／0.99998 |
+
+选 `candidate_tau=0.001` 做 U4 单因素验证。虽然大多数样本未饱和，de_train 这一帧在两个窗口都会近乎只选一个候选，且两帧对 G、L 的投影方向相反。U4 应同时检查候选权重尾部和逐图指标。固定噪声下的两个个例无法区分帧内容与噪声的影响，也不能据此认定整张地图有问题。U5 与 decay 都保留 τ=1，只检验减权强度和时机。上表没有测量 U4 的梯度、训练收益或验证集指标。[参数与优先级](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-u2-next-20261219)
+
+**核查。** 两个窗口最大逐样本路径重建相对误差分别为 2.67×10⁻⁸／2.66×10⁻⁸，均值向量重建相对误差 1.06×10⁻⁷／8.49×10⁻⁸。两组各首个样本均有 0/273 个定位私有张量收到非零 U 梯度。每条样本两张候选图的像素梯度均非零。峰值分配约 21.0 GiB。代码基于 `e1fd7c6d` 及本次[探针改动](scripts/probe_aux_loc_paths.py)。
+
+本机证据：[4000](outputs_diagnostics/u2_p0_20261219.2guKCV/u2_4000.json) · [7550](outputs_diagnostics/u2_p0_20261219.2guKCV/u2_7550.json) · [4000 逐样本](outputs_diagnostics/u2_p0_20261219.2guKCV/u2_4000.jsonl) · [7550 逐样本](outputs_diagnostics/u2_p0_20261219.2guKCV/u2_7550.jsonl) · [配对核验与文件哈希](outputs_diagnostics/u2_p0_20261219.2guKCV/verified_summary.json) · [核验脚本](outputs_diagnostics/u2_p0_20261219.2guKCV/verify.py)。原始报告保留在本机的 `outputs_diagnostics`。复现时在 UniLIP 环境、仓库根目录执行，按分配调整 GPU：
+
+```bash
+set -euo pipefail
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+mkdir -p outputs_diagnostics
+P0_DIR=$(mktemp -d outputs_diagnostics/u2_p0.XXXXXX)
+for STEP in 4000 7550; do
+  nice -n 10 python -u scripts/probe_aux_loc_paths.py \
+    --checkpoint-dir "outputs/csgo_1b/exp40_s2_U2/checkpoint-$STEP" \
+    --out "$P0_DIR/u2_$STEP.json" --sources 20 --source-seed 20261202 \
+    --noise-seeds 17 --gpu-memory-fraction 0.38
+done
 ```

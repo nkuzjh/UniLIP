@@ -135,6 +135,134 @@ class Exp40RunnerTests(unittest.TestCase):
                 _, plan, _ = RUN.training_plan(args, RUN.resolve_config(args, for_training=True))
                 self.assertEqual(plan["fingerprint"], digest)
 
+    def test_u2_followups_change_only_the_planned_factors(self):
+        standard = self.config(RUN.U2_EXPERIMENT)
+        for arm, changes in (
+            ("exp40_s2_U5", {"alpha_loc_aux_schedule_values": [0.0, 0.5]}),
+            ("exp40_s2_U4", {"aux_loc_combined_candidate_tau": 0.001}),
+            ("exp40_s2_U2_decay", {
+                "alpha_loc_aux_schedule_steps": [0, 503, 4000, 7550],
+                "alpha_loc_aux_schedule_values": [0.0, 1.0, 1.0, 0.5],
+                "training_fork_checkpoint": "outputs/csgo_1b/exp40_s2_U2/checkpoint-4000",
+                "training_checkpoint_steps": [4000, 6000, 7550],
+                "training_stop_after_step": 6000,
+            }),
+        ):
+            with self.subTest(arm=arm):
+                cfg = self.config(arm)
+                RUN.validate_config(cfg)
+                self.assertEqual(cfg, {**standard, "exp40_experiment": arm, **changes})
+                for step in ("4000", "final"):
+                    for split, count in (("validation", 2), ("test", 3)):
+                        args = self.args("infer", arm, "--checkpoint-step", step, "--split", split)
+                        commands, path, snapshot = RUN.evaluation_plan(args, cfg)
+                        self.assertEqual(len(commands), count)
+                        self.assertIn(arm, path.parts)
+                        self.assertNotIn("training_fork_checkpoint", snapshot)
+                        self.assertFalse(snapshot["is_loc_aux_loss"])
+                        self.assertFalse(snapshot["is_aux_loc_combined_em_unc_loss"])
+                        self.assertEqual(option(commands[0], "--test-loc-batch-size"), "32")
+                        self.assertEqual(option(commands[-1], "--test-gen-batch-size"), "16")
+                with self.assertRaisesRegex(ValueError, "evaluation requires checkpoint"):
+                    RUN.evaluation_plan(self.args("metrics", arm, "--checkpoint-step", "6000"), cfg)
+
+    def _write_u2_checkpoint(self, out, step, config):
+        checkpoint = out / f"checkpoint-{step}"
+        tag = f"global_step{step}"
+        (checkpoint / tag).mkdir(parents=True)
+        (checkpoint / "latest").write_text(tag)
+        (checkpoint / "trainer_state.json").write_text(json.dumps({
+            "global_step": step, "max_steps": 7550, "train_batch_size": 4,
+        }))
+        (checkpoint / "unilip_resume_batch.json").write_text(json.dumps({
+            "version": 1, "world_size": 2, "per_device_train_batch_size": 4,
+            "gradient_accumulation_steps": 16, "effective_batch_size": 128,
+        }))
+        (checkpoint / "config.json").write_text(json.dumps({
+            **config, "aux_loc_gradient_mode": "legacy", "alpha_loc_aux_loss": 1.0,
+        }))
+        for name in ("model.safetensors", "training_args.bin", "scheduler.pt",
+                     "rng_state_0.pth", "rng_state_1.pth", f"{tag}/mp_rank_00_model_states.pt",
+                     *(f"{tag}/bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt" for rank in range(2))):
+            (checkpoint / name).write_bytes(f"step {step} {name}".encode())
+        return checkpoint
+
+    def _decay_parent(self):
+        args = self.args("train", RUN.U2_EXPERIMENT, "--cuda-devices", "0,1", "--stop-after-step", "0")
+        config = RUN.resolve_config(args, for_training=True)
+        _, plan, out = RUN.training_plan(args, config)
+        out.mkdir(parents=True)
+        plan["source_checkpoint"] = {"path": RUN.SOURCE, "step": 12000, "sha256": "a" * 64}
+        (out / "resolved_config.yaml").write_text(yaml.safe_dump(config))
+        (out / "experiment_plan.json").write_text(json.dumps(plan))
+        self._write_u2_checkpoint(out, 7550, config)
+        return self._write_u2_checkpoint(out, 4000, config), plan
+
+    def test_u2_decay_forks_only_parent_4000_then_resumes_its_own_run(self):
+        parent, original = self._decay_parent()
+        before = {p: p.read_bytes() for p in parent.parent.rglob("*") if p.is_file()}
+        arm = "exp40_s2_U2_decay"
+        out = RUN.output_dir(arm)
+        branch = out / "checkpoint-4000"
+        args = ["train", "--experiment", arm, "--cuda-devices", "0,1", "--stop-after-step", "0"]
+        with patch.object(RUN, "tensor_header", return_value={"tensor_count": 2830}), \
+                patch.object(RUN.subprocess, "run") as launch, patch("sys.stdout", io.StringIO()):
+            self.assertEqual(RUN.main(args), 0)
+            launch.assert_not_called()
+            self.assertFalse(out.exists())
+            self.assertEqual(RUN.main([*args, "--execute"]), 0)
+            launch.assert_called_once()
+            command = launch.call_args.args[0]
+            self.assertEqual(option(command, "--output_dir"), RUN.relative(out))
+            self.assertEqual(option(command, "--max_steps"), "7550")
+            self.assertEqual(option(command, "--gradient_accumulation_steps"), "16")
+            self.assertTrue(branch.is_dir())
+            self.assertFalse(branch.samefile(parent))
+            self.assertFalse((out / "checkpoint-7550").exists())
+            for p in parent.rglob("*"):
+                if p.is_file():
+                    self.assertEqual((branch / p.relative_to(parent)).read_bytes(), before[p])
+            # Trainer may sanitize the copied state in place on a different host.
+            self.assertFalse((branch / "trainer_state.json").samefile(parent / "trainer_state.json"))
+            plan_path = out / "experiment_plan.json"
+            plan = json.loads(plan_path.read_text())
+            self.assertEqual(plan["source_checkpoint"], original["source_checkpoint"])
+            fork = plan["fork_checkpoint"]
+            self.assertEqual(fork["experiment"], RUN.U2_EXPERIMENT)
+            self.assertEqual(fork["step"], 4000)
+            self.assertEqual(fork["sha256"], RUN.digest_file(parent / "model.safetensors"))
+            config = RUN.read_yaml(out / "resolved_config.yaml")
+            for step in (4000, 6000):
+                if step == 6000:
+                    self._write_u2_checkpoint(out, step, config)
+                launch.reset_mock()
+                self.assertEqual(RUN.main([*args, "--execute", "--resume"]), 0)
+                launch.assert_called_once()
+                resumed = json.loads(plan_path.read_text())
+                self.assertEqual(resumed["resume_checkpoint"], RUN.relative(out / f"checkpoint-{step}"))
+                self.assertEqual(resumed["fork_checkpoint"], fork)
+                self.assertEqual(resumed["source_checkpoint"], original["source_checkpoint"])
+        self.assertEqual(before, {p: p.read_bytes() for p in parent.parent.rglob("*") if p.is_file()})
+
+    def test_u2_decay_rejects_incomplete_fork_or_incompatible_runtime(self):
+        parent, _ = self._decay_parent()
+        arm = "exp40_s2_U2_decay"
+        args = ["train", "--experiment", arm, "--execute"]
+        with patch.object(RUN, "tensor_header", return_value={}), patch.object(RUN.subprocess, "run") as launch, \
+                patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            for name in ("rng_state_1.pth", "global_step4000/bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt"):
+                with self.subTest(missing=name):
+                    path = parent / name
+                    payload = path.read_bytes()
+                    path.unlink()
+                    self.assertEqual(RUN.main([*args, "--cuda-devices", "0,1", "--stop-after-step", "0"]), 1)
+                    path.write_bytes(payload)
+            for devices, stop in (("0", 0), ("0,1", 2000), ("0,1", 4000)):
+                with self.subTest(devices=devices, stop=stop):
+                    self.assertEqual(RUN.main([*args, "--cuda-devices", devices, "--stop-after-step", str(stop)]), 1)
+            launch.assert_not_called()
+            self.assertFalse((RUN.output_dir(arm) / "checkpoint-4000").exists())
+
     def test_u2_custom_pause_can_resume_without_changing_the_fixed_schedule(self):
         arm = RUN.U2_EXPERIMENT
         checkpoint, config, original = self.managed(arm, 2750)

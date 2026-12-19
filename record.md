@@ -10990,10 +10990,13 @@ exp39_consloc12首个checkpoint为12000；exp38新组首个为local4000。保存
 | exp40_s2_U2 | run_exp40_seen10.py | 同上 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
 | exp40_s2_U2_imageonly（12月3日新增） | run_exp40_seen10.py | exp39@12000 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
 | exp40_s2_both | run_exp40_seen10.py | 同上 | local4000／7550 | local4000／7550 | 19550 |
+| [exp40_s2_U5](#exp40-s2-u5) | run_exp40_seen10.py | exp39@12000 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
+| [exp40_s2_U4](#exp40-s2-u4) | run_exp40_seen10.py | exp39@12000 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
+| [exp40_s2_U2_decay](#exp40-s2-u2-decay) | run_exp40_seen10.py | 标准 U2@local4000（累计16000）完整状态 | 复用4000，新增6000／7550＋自定义暂停点 | 复用4000，新评7550 | 19550 |
 
 定位推理batch32、生成batch16、seed42，metrics参数与infer一致；validation的all只包含定位＋离散生成，test的all额外包含连续生成。定位infer已计算指标，metrics验证定位摘要；生成metrics计算并汇总指标。指标计算batch为1，与推理batch不同。
 
-首次默认使用minimal资产。切换全量资产时，仅在首次train将 --asset-mode minimal 替换为 --asset-mode full --data-dir /path/to/preprocessed_data；resume／infer／metrics读取已保存的配置，不中途改后端。可用 --model-path /path/to/UniLIP-1B --pi05-path /path/to/pi05_base 指定迁移服务器的基础模型路径。exp40首次训练还需要原exp39的 checkpoint-12000/model.safetensors、该checkpoint的 trainer_state.json 以及exp39根目录 resolved_config.yaml／experiment_plan.json；来源验证不要求加载exp39 final。
+首次默认使用minimal资产。切换全量资产时，仅在首次train将 --asset-mode minimal 替换为 --asset-mode full --data-dir /path/to/preprocessed_data；resume／infer／metrics读取已保存的配置，不中途改后端。可用 --model-path /path/to/UniLIP-1B --pi05-path /path/to/pi05_base 指定迁移服务器的基础模型路径。从 exp39@12000 初始化的 exp40 首次训练还需要原exp39的 checkpoint-12000/model.safetensors、该checkpoint的 trainer_state.json 以及exp39根目录 resolved_config.yaml／experiment_plan.json；来源验证不要求加载exp39 final。[U2_decay](#exp40-s2-u2-decay) 直接使用标准 U2 的完整状态，保持父实验的数据后端和路径。
 
 下方每个bash片段自带实验名、GPU与端口变量，必须在UniLIP项目根目录及已配置依赖的环境中执行。按实际服务器修改GPU编号，避免多个片段同时占用同一GPU。Stage 1示例单卡micro64／GAS2；Stage 2示例单卡micro4／GAS32，目标有效batch均128。恢复时保持首次GPU数量、microbatch与seed。可先只读检查配置：
 
@@ -11147,8 +11150,8 @@ nohup bash -c '
 set -euo pipefail
 export PYTHONUNBUFFERED=1
 EXPERIMENT=exp40_s2_U2
-TRAIN_GPUS=4,5
-EVAL_GPU=4
+TRAIN_GPUS=1,2
+EVAL_GPU=1
 MASTER_PORT=29698
 COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
 TRAIN_ARGS=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT")
@@ -11197,8 +11200,8 @@ nohup bash -c '
 set -euo pipefail
 export PYTHONUNBUFFERED=1
 EXPERIMENT=exp40_s2_U2_imageonly
-TRAIN_GPUS=1,2
-EVAL_GPU=2
+TRAIN_GPUS=0,1
+EVAL_GPU=1
 MASTER_PORT=29741
 RUN=(python scripts/run_exp40_seen10.py)
 COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
@@ -11206,11 +11209,6 @@ TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port
 EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
 
 for STEP in 7550; do
-  if [[ "$STEP" == 4000 ]]; then
-    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000 --resume
-  else
-    "${RUN[@]}" train "${TRAIN[@]}" --resume --stop-after-step 0
-  fi
   for SPLIT in test; do
     "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
     "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
@@ -11220,6 +11218,11 @@ done
 
   for SPLIT in validation test; do
   for STEP in 4000 7550; do
+    if [[ "$STEP" == 4000 ]]; then
+    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000 --resume
+    else
+        "${RUN[@]}" train "${TRAIN[@]}" --resume --stop-after-step 0
+    fi
 ```
 
 **单独恢复训练。** 从本组最新的完整 checkpoint 恢复，GPU 数、microbatch、seed 与首次训练一致。`STOP_AFTER_STEP=0` 直达 final。设为大于当前步数且不超过 7550 的绝对 local 步数，可在该步额外保存并暂停。若要先补 4000 的评测，请先在 4000 暂停，或对已保存的 4000 直接执行下方评测。
@@ -11245,6 +11248,175 @@ python scripts/run_exp40_seen10.py infer "${EVAL_ARGS[@]}"
 python scripts/run_exp40_seen10.py metrics "${EVAL_ARGS[@]}"
 ```
 
+
+**2026-12-19：U2 后续消融。** [实验设计](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-u2-next-20261219) · [P0 梯度诊断](CSGO_BENCHMARK_V2_GRADIENT_DIAGNOSTICS.md#exp40-u2-p0-20261219)。以下三组均沿用标准 U2 的 `legacy` 梯度路径、主 αloc=4、两候选，关闭 perception。示例均使用双卡 micro4／GAS16、seed42、定位 batch32、生成 batch16。按可用 GPU 逐组启动，避免同时占用同一组卡。U5 和 U4 首次使用全量数据时，将 `--asset-mode minimal` 改为 `--asset-mode full --data-dir /path/to/preprocessed_data`。
+
+<a id="exp40-s2-u5"></a>
+
+### exp40_s2_U5：aux-loc 终值 0.5
+
+从 `exp39@12000` 重新开始 Stage 2。相比标准 U2，仅将 aux-loc 在 local0～503 的 ramp 终值从 1 降为 0.5，之后恒定为 0.5，`candidate_tau=1`。 [配置](csgo_configs/exp40_s2_U5.yaml)
+
+**首次训练与两次评测。** 省略 `--stop-after-step` 时默认在 2000 保存后暂停。下例先训到 4000，完成 validation 和 test，再从本组 4000 恢复到 7550 并评测。2000 和 6000 只保存，训练继续。
+
+```bash
+mkdir -p fst_outs
+nohup bash -c '
+set -euo pipefail
+export PYTHONUNBUFFERED=1
+EXPERIMENT=exp40_s2_U5
+TRAIN_GPUS=1,2
+EVAL_GPU=1
+MASTER_PORT=29750
+RUN=(python scripts/run_exp40_seen10.py)
+COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
+TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT")
+EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
+for STEP in 4000 final; do
+  if [[ "$STEP" == 4000 ]]; then
+    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000
+  else
+    "${RUN[@]}" train "${TRAIN[@]}" --resume --stop-after-step 0
+  fi
+  for SPLIT in validation test; do
+    "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
+    "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
+  done
+done
+' >> fst_outs/exp40_s2_U5.nohup.out 2>&1 < /dev/null &
+```
+
+**单独恢复训练。** 本组已有完整 checkpoint 时使用。0 直达 final，也可指定大于当前步数的绝对 local 暂停点。
+
+```bash
+EXPERIMENT=exp40_s2_U5
+TRAIN_GPUS=0,1
+MASTER_PORT=29750
+STOP_AFTER_STEP=0
+python scripts/run_exp40_seen10.py train --experiment "$EXPERIMENT" --resume --stop-after-step "$STOP_AFTER_STEP" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT" --seed 42 --execute
+```
+
+**单节点推理与评测。** `STEP=4000` 或 `final`，`SPLIT=validation` 或 `test`。
+
+```bash
+EXPERIMENT=exp40_s2_U5
+STEP=4000
+SPLIT=test
+EVAL_GPU=1
+EVAL_ARGS=(--experiment "$EXPERIMENT" --checkpoint-step "$STEP" --split "$SPLIT" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --seed 42 --cuda-devices "$EVAL_GPU" --execute)
+python scripts/run_exp40_seen10.py infer "${EVAL_ARGS[@]}" &&
+  python scripts/run_exp40_seen10.py metrics "${EVAL_ARGS[@]}"
+```
+
+<a id="exp40-s2-u4"></a>
+
+### exp40_s2_U4：candidate_tau=0.001
+
+从 `exp39@12000` 重新开始 Stage 2。相比标准 U2，仅将 `aux_loc_combined_candidate_tau` 从 1 改为 0.001，`unc_tau=1`，aux-loc 仍在 local0～503 升至 1。 [配置](csgo_configs/exp40_s2_U4.yaml)
+
+**首次训练与两次评测。** 省略 `--stop-after-step` 时默认在 2000 保存后暂停。下例先训到 4000，完成 validation 和 test，再从本组 4000 恢复到 7550 并评测。2000 和 6000 只保存，训练继续。
+
+```bash
+mkdir -p fst_outs
+nohup bash -c '
+set -euo pipefail
+export PYTHONUNBUFFERED=1
+EXPERIMENT=exp40_s2_U4
+TRAIN_GPUS=0,1
+EVAL_GPU=1
+MASTER_PORT=29751
+RUN=(python scripts/run_exp40_seen10.py)
+COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
+TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT")
+EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
+for STEP in 4000 final; do
+  if [[ "$STEP" == 4000 ]]; then
+    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000
+  else
+    "${RUN[@]}" train "${TRAIN[@]}" --resume --stop-after-step 0
+  fi
+  for SPLIT in validation test; do
+    "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
+    "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
+  done
+done
+' >> fst_outs/exp40_s2_U4.nohup.out 2>&1 < /dev/null &
+```
+
+**单独恢复训练。** 本组已有完整 checkpoint 时使用。0 直达 final，也可指定大于当前步数的绝对 local 暂停点。
+
+```bash
+EXPERIMENT=exp40_s2_U4
+TRAIN_GPUS=0,1
+MASTER_PORT=29751
+STOP_AFTER_STEP=0
+python scripts/run_exp40_seen10.py train --experiment "$EXPERIMENT" --resume --stop-after-step "$STOP_AFTER_STEP" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT" --seed 42 --execute
+```
+
+**单节点推理与评测。** `STEP=4000` 或 `final`，`SPLIT=validation` 或 `test`。
+
+```bash
+EXPERIMENT=exp40_s2_U4
+STEP=4000
+SPLIT=test
+EVAL_GPU=1
+EVAL_ARGS=(--experiment "$EXPERIMENT" --checkpoint-step "$STEP" --split "$SPLIT" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --seed 42 --cuda-devices "$EVAL_GPU" --execute)
+python scripts/run_exp40_seen10.py infer "${EVAL_ARGS[@]}" &&
+  python scripts/run_exp40_seen10.py metrics "${EVAL_ARGS[@]}"
+```
+
+<a id="exp40-s2-u2-decay"></a>
+
+### exp40_s2_U2_decay：复用标准 U2 的 local4000，后半程减权
+
+训练从标准 `exp40_s2_U2` 的 local4000（累计16000）分叉，继续 **3550 步**。保持 `candidate_tau=1`，aux-loc 从 local4000 的 1 线性降至 local7550 的 0.5。保留原 7550 步学习率调度，恢复模型、optimizer、scheduler、各 rank 的 RNG 和 Trainer 状态。
+
+首次在训练服务器准备 `outputs/csgo_1b/exp40_s2_U2/` 下的 `resolved_config.yaml`、`experiment_plan.json` 和**完整** `checkpoint-4000/`（含 `global_step4000/`），无需另备 `exp39` 权重。入口将父 checkpoint 复制到 `outputs/csgo_1b/exp40_s2_U2_decay/checkpoint-4000/`，复制额外占约 9.5 GiB。新训练和评测使用独立目录。保持父实验的两卡、micro4、GAS16、seed42、minimal 后端及数据路径。 [配置](csgo_configs/exp40_s2_U2_decay.yaml)
+
+**首次续训和 final 评测。** 首次不加 `--resume`，入口固定从父组 local4000 恢复。省略 `--stop-after-step` 会在 6000 保存后暂停，下例显式设为 0，经过 6000 保存后继续到 7550。4000 直接引用[标准 U2](#exp40-s2-u2-checkpoints) 的同节点结果，缺少的 split 可用父组的单节点命令补齐。这里只对 final 做新的 validation 和 test。
+
+```bash
+mkdir -p fst_outs
+nohup bash -c '
+set -euo pipefail
+export PYTHONUNBUFFERED=1
+EXPERIMENT=exp40_s2_U2_decay
+TRAIN_GPUS=0,1
+EVAL_GPU=1
+MASTER_PORT=29752
+RUN=(python scripts/run_exp40_seen10.py)
+COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
+TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT")
+EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
+"${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 0
+for SPLIT in validation test; do
+  "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step final --split "$SPLIT"
+  "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step final --split "$SPLIT"
+done
+' >> fst_outs/exp40_s2_U2_decay.nohup.out 2>&1 < /dev/null &
+```
+
+**单独恢复训练。** 子目录已有完整 checkpoint 后加 `--resume`，从本组最近的完整状态继续。0 直达 final，可在 4001～7550 中指定大于当前步数的暂停点。
+
+```bash
+EXPERIMENT=exp40_s2_U2_decay
+TRAIN_GPUS=0,1
+MASTER_PORT=29752
+STOP_AFTER_STEP=0
+python scripts/run_exp40_seen10.py train --experiment "$EXPERIMENT" --resume --stop-after-step "$STOP_AFTER_STEP" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT" --seed 42 --execute
+```
+
+**单节点推理与评测。** `STEP=final` 即 7550，`SPLIT=validation` 或 `test`。
+
+```bash
+EXPERIMENT=exp40_s2_U2_decay
+STEP=final
+SPLIT=test
+EVAL_GPU=1
+EVAL_ARGS=(--experiment "$EXPERIMENT" --checkpoint-step "$STEP" --split "$SPLIT" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --seed 42 --cuda-devices "$EVAL_GPU" --execute)
+python scripts/run_exp40_seen10.py infer "${EVAL_ARGS[@]}" &&
+  python scripts/run_exp40_seen10.py metrics "${EVAL_ARGS[@]}"
+```
 
 ### exp40_s2_both：exp39@12000 → Stage 2
 

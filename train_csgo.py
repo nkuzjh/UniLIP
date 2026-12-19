@@ -2585,6 +2585,20 @@ def train(attn_implementation=None, *, probe_request=None):
         csgo_config["finetune_init_ckpt_path"] = str(probe_request["checkpoint_weights"])
         csgo_config["finetune_init_strict"] = True
 
+    fork_checkpoint = csgo_config.get("training_fork_checkpoint")
+    if fork_checkpoint and probe_request is None:
+        # A missing private checkpoint must never turn a full-state fork into a fresh fine-tune.
+        destination = Path(training_args.output_dir)
+        latest = get_latest_checkpoint_path(training_args.output_dir)
+        plan = json.loads((destination / "experiment_plan.json").read_text())
+        if (destination.name != csgo_config.get("exp40_experiment") or not latest
+                or plan.get("experiment") != destination.name
+                or plan.get("fork_checkpoint", {}).get("path") != fork_checkpoint
+                or Path(latest).resolve() != Path(plan["resume_checkpoint"]).resolve()
+                or Path(latest).resolve().parent != destination.resolve()
+                or Path(latest).resolve() == Path(fork_checkpoint).resolve()):
+            raise ValueError("Full-state fork requires a private checkpoint staged by run_exp40_seen10.py")
+
     training_stop_after_step = csgo_config.get("training_stop_after_step")
     if training_stop_after_step is not None:
         # Validate before constructing the model or any dataloaders.
