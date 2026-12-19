@@ -2,7 +2,9 @@
 
 **2026-11-13后续路线更新**：按用户决定，新增预算优先投入`exp39_consloc2`及从`exp39@12000`开始的`exp40_s2_P4`／`exp40_s2_U2`／`exp40_s2_both`，本轮不安排exp38继续至final。四组的配置、保存／评测节点和研究边界见[EXP40设计与进度](CSGO_BENCHMARK_V2_EXP40_SEEN10.md)，可执行命令见[record.md](record.md#exp39-exp40-seen10-20261113)。下文保留exp38／exp39既有设计、实测结果及历史建议，不将exp38缺少final视为最终失败的证据。
 
-**2026-11-19结果同步**。`exp39_consloc2` 的累计16000／19550步 test 三项已加入下方对照表。该组 validation 结果、`exp40_1_s2_both` 的累计18000步 test 三项及三系列分析见[最新结果与分析](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp38-exp39-exp40-analysis-20261119)。
+**2026-11-19结果同步**。`exp39_consloc2` 的累计16000／19550步 test 三项已加入下方对照表。该组 validation 结果、`exp40_1_s2_both` 的累计18000步 test 三项及三系列分析见[11月19日分析快照](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp38-exp39-exp40-analysis-20261119)。
+
+**2026-12-01结果同步**。三个 exp39 配方的16000／19550步 test 已复核。来自 `exp39@12000` 的 exp40 实测值加入下方同累计步数表，`exp40_1_s2_both` 的18000／20000／22000步结果单列。[exp39／exp40 实验进度](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#实验进度与结果记录)、[累计16000步](#exp38-exp39-test-16000)、[final test](#exp38-exp39-final-20261112)、[额外预算试验](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-1-s2-both-results-20261201)
 
 ## 设计方案（2026-11-07，先记录后实现；辅助配方按用户最新指令改为P4＋U2）
 
@@ -129,7 +131,7 @@ local4000是预先指定的中间test报告点，local7550是固定正式终点�
 
 <a id="exp38-exp39-test-16000"></a>
 
-## 中间节点对照：累计16000步 test（2026-11-19 更新）
+## 中间节点对照：累计16000步 test（2026-12-01 更新）
 
 按指定对照节点，已同步并核对 `exp32_loc@16000` 的 Seen-10 test 定位和 `exp32_gen@16000` 的 test 离散／连续生成结果，**三个任务均已完成**。推理manifest与结果摘要均绑定各自的 `checkpoint-16000/model.safetensors`；两份checkpoint的 `trainer_state.json` 均为 `global_step=16000,max_steps=19500`。定位／离散各20000条，连续12800帧，均覆盖完整十图。
 
@@ -151,7 +153,7 @@ local4000是预先指定的中间test报告点，local7550是固定正式终点�
 - 离散生成：[discrete/summary.json](outputs_eval/benchmark_v2/exp32_gen/checkpoint-16000/test/seed_42/infer_bs16/discrete/summary.json)。
 - 连续生成：[continuous/summary.json](outputs_eval/benchmark_v2/exp32_gen/checkpoint-16000/test/seed_42/infer_bs16/continuous/summary.json)。
 
-以下三表为累计16000次更新的完整实测对照，统一保留三位小数。新增推理batch列，**both行的batch与其余行不同，生成存在活跃Dropout，不能把跨batch差值直接归因于辅助loss**。定位／离散各20000条、连续12800帧；均为test、seed42、十图等权宏平均。训练／来源和最新分析见下文；不混入历史batch1／8的其他实验结果。
+以下三表汇总累计16000次更新的实测指标，统一保留三位小数。定位／离散各20000条，连续12800帧，均为 test、seed42、十图等权宏平均。各表记录实际推理 batch。`exp38_s2_both` 的定位／生成 batch 为16／8，生成存在活跃 Dropout，辅助损失的对照需匹配推理设置。exp40 的 Stage 2 local4000 从 `exp39@12000` 起算，累计同为16000步。[本轮结果分析](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp39-exp40-analysis-20261201)
 
 ### test 定位对照
 
@@ -165,6 +167,8 @@ local4000是预先指定的中间test报告点，local7550是固定正式终点�
 | `exp39` | 16000（单阶段） | 16000 | 32 | test推理／评测已完成 | 49.459 | 3.072 | 2.883 | 26.914 |
 | `exp39_consloc2` | 16000（单阶段） | 16000 | 32 | 十图摘要已核对 | 116.252 | 5.831 | 3.416 | 49.567 |
 | `exp39_consloc12` | 16000（单阶段） | 16000 | 32 | test推理／评测已完成 | 102.510 | 5.451 | 3.074 | 43.329 |
+| [exp40_s2_P4](outputs_loc/benchmark_v2/exp40_s2_P4/checkpoint-4000/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | Stage 2 local4000 | 16000 | 32 | 十图摘要已核对 | 48.188 | 3.093 | 3.149 | 26.848 |
+| [exp40_s2_both](outputs_loc/benchmark_v2/exp40_s2_both/checkpoint-4000/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | Stage 2 local4000 | 16000 | 32 | 十图摘要已核对 | 50.861 | 3.072 | 3.111 | 26.913 |
 | `exp37` | 16000（单阶段） | 16000 | 32 | test推理／评测已完成 | 53.576 | 3.085 | 3.193 | 28.149 |
 
 ### test 离散生成对照
@@ -179,6 +183,8 @@ local4000是预先指定的中间test报告点，local7550是固定正式终点�
 | `exp39` | 16000（单阶段） | 16000 | 16 | test推理／评测已完成 | 13.708 | 0.410 | 0.626 | 0.508 | 35.956 |
 | `exp39_consloc2` | 16000（单阶段） | 16000 | 16 | 十图摘要已核对 | 14.066 | 0.417 | 0.611 | 0.516 | 36.283 |
 | `exp39_consloc12` | 16000（单阶段） | 16000 | 16 | test推理／评测已完成 | 13.799 | 0.414 | 0.621 | 0.510 | 35.719 |
+| [exp40_s2_P4](outputs_eval/benchmark_v2/exp40_s2_P4/checkpoint-4000/test/seed_42/infer_bs16/discrete/summary.json) | Stage 2 local4000 | 16000 | 16 | 十图摘要已核对 | 13.710 | 0.409 | 0.626 | 0.508 | 36.319 |
+| [exp40_s2_both](outputs_eval/benchmark_v2/exp40_s2_both/checkpoint-4000/test/seed_42/infer_bs16/discrete/summary.json) | Stage 2 local4000 | 16000 | 16 | 十图摘要已核对 | 13.691 | 0.405 | 0.625 | 0.509 | 36.308 |
 | `exp37` | 16000（单阶段） | 16000 | 16 | test推理／评测已完成 | 13.605 | 0.409 | 0.634 | 0.503 | 36.456 |
 
 ### test 连续生成对照
@@ -193,6 +199,8 @@ local4000是预先指定的中间test报告点，local7550是固定正式终点�
 | `exp39` | 16000（单阶段） | 16000 | 16 | test推理／评测已完成 | 13.925 | 0.411 | 0.615 | 0.517 | 37.257 | 43.354 | 17.390 | 959.891 |
 | `exp39_consloc2` | 16000（单阶段） | 16000 | 16 | 十图摘要已核对 | 14.420 | 0.422 | 0.593 | 0.530 | 34.471 | 40.709 | 17.222 | 888.619 |
 | `exp39_consloc12` | 16000（单阶段） | 16000 | 16 | test推理／评测已完成 | 14.106 | 0.416 | 0.606 | 0.521 | 36.298 | 42.453 | 17.269 | 915.466 |
+| [exp40_s2_P4](outputs_eval/benchmark_v2/exp40_s2_P4/checkpoint-4000/test/seed_42/infer_bs16/continuous/summary.json) | Stage 2 local4000 | 16000 | 16 | 十图摘要已核对 | 13.952 | 0.412 | 0.615 | 0.515 | 37.420 | 43.513 | 17.265 | 933.683 |
+| [exp40_s2_both](outputs_eval/benchmark_v2/exp40_s2_both/checkpoint-4000/test/seed_42/infer_bs16/continuous/summary.json) | Stage 2 local4000 | 16000 | 16 | 十图摘要已核对 | 13.991 | 0.410 | 0.612 | 0.519 | 36.989 | 43.085 | 17.287 | 959.078 |
 | `exp37` | 16000（单阶段） | 16000 | 16 | test推理／评测已完成 | 13.910 | 0.415 | 0.620 | 0.512 | 37.339 | 43.445 | 17.204 | 969.281 |
 
 ### 2026-11-09：exp38_s2_joint@4000 同步记录与阶段性比较
@@ -348,7 +356,7 @@ exp39的根Trainer状态为 `global_step=max_steps=19550,epoch=50`，三个check
 
 <a id="exp38-exp39-final-20261112"></a>
 
-### 最终节点：final test 综合对照（2026-11-19 更新）
+### 最终节点：final test 综合对照（2026-12-01 更新）
 
 本节按final汇总。按用户确认，**19500与19550之间由batch／梯度累计形成的50步差异视为允许误差**，不据此排除单任务对照；末列仍如实记录累计更新数。两阶段的25500／25550同样保留实际值，其6000步续训成本不会并入单阶段19500／19550预算。
 
@@ -358,6 +366,7 @@ exp39的根Trainer状态为 `global_step=max_steps=19550,epoch=50`，三个check
 - 旧exp31／exp32系列与exp37采用历史batch1结果；“1（历史配置）”表示旧配置与记录的batch值，旧manifest未独立记录实际执行batch。exp37_s2／gen／loc／both使用batch8，both_b1定位batch32、生成batch16。推理batch与指标计算batch不同；各batch结果不混称严格同设置消融。exp37_s2_gen离散指标在CPU计算，其余所列Stage 2生成结果沿用各自已记录评测设置。
 - **2026-11-13复查：exp39与exp39_consloc12的19550步test三任务均完整，已回填6行、34个指标值。** 摘要绑定各自`checkpoint-19550/model.safetensors`，seed42，实际定位batch32、生成batch16；定位／离散各20000条、连续12800帧，完整覆盖十图。已复核十图等权宏平均，生成覆盖率100%；数值与此前[原始记录](#exp39-stage1-final-retained-20261112)一致，这是已有结果的回填，并非新运行。
 - **2026-11-19复查**。`exp39_consloc2@19550` 三项 test 结果已同步。定位／生成 batch32／16、seed42，定位／离散各20000条、连续12800帧，已复核来源及十图宏平均。
+- **2026-12-01复查**。exp40 在 local7550 的实测指标对应累计19550步，按任务回填。训练来源为 `exp39@12000`。从 `exp39@16000` 开始的 `exp40_1_s2_both` 最终累计22000步，见[额外预算试验结果](CSGO_BENCHMARK_V2_EXP40_SEEN10.md#exp40-1-s2-both-results-20261201)。
 - **exp38四个分支的final指标继续留“—”**：本机仅见local4000结果，未见local7550（累计19550）或local7500（累计19500）的最终推理／评测结果；exp39也未见另一个19500步结果集。exp38占位行的batch仍是runner默认定位32／生成16，累计steps是既定预算，不代表已完成。4000步结果继续只列在累计16000步表。本次不修改任何训练计划，不新增6000步训练，也不将未同步解释为远端未完成。
 - exp32_1的19550步沿用[此前训练状态核对](csgo_benchmark_v2_table1_seen10.md#exp37-定位最终test)；当前本机root训练状态缺失，三任务指标仍完整。exp32_gen／loc的19500步另由exp37_s2_gen／loc来源计划绑定确认。
 
@@ -386,6 +395,8 @@ exp39的根Trainer状态为 `global_step=max_steps=19550,epoch=50`，三个check
 | [exp39](outputs_loc/benchmark_v2/exp39/checkpoint-19550/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | [原始初始化→Stage 1联合；αloc=4，无辅助](csgo_configs/exp39.yaml) | final@19550 | 47.050 | 2.863 | 2.713 | 26.119 | 32 | 19550 |
 | [exp39_consloc2](outputs_loc/benchmark_v2/exp39_consloc2/checkpoint-19550/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | [原始初始化→Stage 1联合；αloc=2，无辅助](csgo_configs/exp39_consloc2.yaml) | final@19550 | 105.651 | 5.415 | 3.096 | 46.347 | 32 | 19550 |
 | [exp39_consloc12](outputs_loc/benchmark_v2/exp39_consloc12/checkpoint-19550/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | [原始初始化→Stage 1联合；αloc=12，无辅助](csgo_configs/exp39_consloc12.yaml) | final@19550 | 95.145 | 5.157 | 3.132 | 41.284 | 32 | 19550 |
+| [exp40_s2_P4](outputs_loc/benchmark_v2/exp40_s2_P4/checkpoint-7550/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | [exp39@12000→联合P4，αloc=4](csgo_configs/exp40_s2_P4.yaml) | final@local7550 | 46.769 | 2.876 | 2.736 | 26.079 | 32 | 19550 |
+| [exp40_s2_both](outputs_loc/benchmark_v2/exp40_s2_both/checkpoint-7550/test/seed_42/infer_bs32/benchmark_csgo_v2_loc.json) | [exp39@12000→联合P4＋U2，αloc=4](csgo_configs/exp40_s2_both.yaml) | final@local7550 | 46.290 | 2.853 | 2.774 | 26.258 | 32 | 19550 |
 
 #### test 离散生成
 
@@ -412,6 +423,7 @@ exp39的根Trainer状态为 `global_step=max_steps=19550,epoch=50`，三个check
 | [exp39](outputs_eval/benchmark_v2/exp39/checkpoint-19550/test/seed_42/infer_bs16/discrete/summary.json) | [原始初始化→Stage 1联合；αloc=4，无辅助](csgo_configs/exp39.yaml) | final@19550 | 13.839 | 0.414 | 0.621 | 0.511 | 35.400 | 16 | 19550 |
 | [exp39_consloc2](outputs_eval/benchmark_v2/exp39_consloc2/checkpoint-19550/test/seed_42/infer_bs16/discrete/summary.json) | [原始初始化→Stage 1联合；αloc=2，无辅助](csgo_configs/exp39_consloc2.yaml) | final@19550 | 14.189 | 0.416 | 0.604 | 0.521 | 35.227 | 16 | 19550 |
 | [exp39_consloc12](outputs_eval/benchmark_v2/exp39_consloc12/checkpoint-19550/test/seed_42/infer_bs16/discrete/summary.json) | [原始初始化→Stage 1联合；αloc=12，无辅助](csgo_configs/exp39_consloc12.yaml) | final@19550 | 13.926 | 0.411 | 0.614 | 0.516 | 35.530 | 16 | 19550 |
+| [exp40_s2_P4](outputs_eval/benchmark_v2/exp40_s2_P4/checkpoint-7550/test/seed_42/infer_bs16/discrete/summary.json) | [exp39@12000→联合P4，αloc=4](csgo_configs/exp40_s2_P4.yaml) | final@local7550 | 13.745 | 0.410 | 0.623 | 0.510 | 35.659 | 16 | 19550 |
 
 #### test 连续生成
 
@@ -438,6 +450,7 @@ exp39的根Trainer状态为 `global_step=max_steps=19550,epoch=50`，三个check
 | [exp39](outputs_eval/benchmark_v2/exp39/checkpoint-19550/test/seed_42/infer_bs16/continuous/summary.json) | [原始初始化→Stage 1联合；αloc=4，无辅助](csgo_configs/exp39.yaml) | final@19550 | 14.197 | 0.419 | 0.603 | 0.523 | 36.168 | 42.313 | 17.213 | 921.205 | 16 | 19550 |
 | [exp39_consloc2](outputs_eval/benchmark_v2/exp39_consloc2/checkpoint-19550/test/seed_42/infer_bs16/continuous/summary.json) | [原始初始化→Stage 1联合；αloc=2，无辅助](csgo_configs/exp39_consloc2.yaml) | final@19550 | 14.569 | 0.420 | 0.586 | 0.535 | 34.002 | 40.264 | 17.252 | 865.734 | 16 | 19550 |
 | [exp39_consloc12](outputs_eval/benchmark_v2/exp39_consloc12/checkpoint-19550/test/seed_42/infer_bs16/continuous/summary.json) | [原始初始化→Stage 1联合；αloc=12，无辅助](csgo_configs/exp39_consloc12.yaml) | final@19550 | 14.256 | 0.413 | 0.599 | 0.528 | 35.879 | 42.034 | 17.353 | 879.816 | 16 | 19550 |
+| [exp40_s2_P4](outputs_eval/benchmark_v2/exp40_s2_P4/checkpoint-7550/test/seed_42/infer_bs16/continuous/summary.json) | [exp39@12000→联合P4，αloc=4](csgo_configs/exp40_s2_P4.yaml) | final@local7550 | 13.986 | 0.411 | 0.612 | 0.519 | 37.370 | 43.425 | 17.393 | 921.985 | 16 | 19550 |
 
 ### 2026-11-13：分析快照
 

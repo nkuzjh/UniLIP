@@ -3099,6 +3099,7 @@ class Unified_UniLIP_InternVLForCausalLM(InternVLForConditionalGeneration, Unifi
         return_dict: bool,
         actions: torch.Tensor,
         loss_mask: torch.Tensor,
+        candidate_pixel_pairs: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Dict[str, torch.Tensor]:
         if num_samples < 1:
             raise ValueError(f"{branch_name}_num_samples must be >= 1.")
@@ -3141,8 +3142,15 @@ class Unified_UniLIP_InternVLForCausalLM(InternVLForConditionalGeneration, Unifi
                         und_image_map=und_image_map,
                     )
 
+                if candidate_pixel_pairs is not None:
+                    if not pred_pixels_input.requires_grad:
+                        raise RuntimeError("Image-only aux-loc requires differentiable candidate pixels.")
+                    evaluator_pixels = pred_pixels_input.detach().requires_grad_(True)
+                    candidate_pixel_pairs.append((pred_pixels_input, evaluator_pixels))
+                else:
+                    evaluator_pixels = pred_pixels_input
                 metrics = self._forward_aux_loc_single_step_metrics(
-                    pred_pixels_input=pred_pixels_input,
+                    pred_pixels_input=evaluator_pixels,
                     sigmas=sigmas,
                     aux_loc_input_ids=aux_loc_input_ids,
                     aux_loc_labels=aux_loc_labels,
@@ -3611,6 +3619,10 @@ class Unified_UniLIP_InternVLForCausalLM(InternVLForConditionalGeneration, Unifi
         if unc_eps <= 0.0:
             raise ValueError("aux_loc_combined_unc_eps must be > 0.")
 
+        gradient_mode = getattr(self.config, "aux_loc_gradient_mode", "legacy")
+        if gradient_mode not in ("legacy", "image_only"):
+            raise ValueError(f"Unsupported aux_loc_gradient_mode: {gradient_mode!r}")
+        candidate_pixel_pairs = [] if gradient_mode == "image_only" and torch.is_grad_enabled() else None
         candidate_metrics = self._collect_aux_loc_candidate_metrics(
             num_samples=num_samples,
             share_loc_noise=bool(getattr(self.config, "aux_loc_combined_share_loc_noise", True)),
@@ -3629,6 +3641,7 @@ class Unified_UniLIP_InternVLForCausalLM(InternVLForConditionalGeneration, Unifi
             return_dict=return_dict,
             actions=actions,
             loss_mask=loss_mask,
+            candidate_pixel_pairs=candidate_pixel_pairs,
         )
         losses = candidate_metrics["weighted_mse"]
         candidate_active_mask = candidate_metrics.get("timestep_active_mask", None)
@@ -3676,6 +3689,16 @@ class Unified_UniLIP_InternVLForCausalLM(InternVLForConditionalGeneration, Unifi
             "aux_loc_timestep_weight_max": candidate_metrics["timestep_weight"].detach().max().to(torch.float32),
             "aux_loc_low_noise_active_ratio": candidate_metrics["timestep_active_mask"].detach().mean().to(torch.float32),
         }
+        if candidate_pixel_pairs is not None:
+            # Keep the measured loss value and attach only the pixel cotangents
+            # to the generator graph. The outer loss applies the scheduled weight.
+            generated_pixels, evaluator_pixels = zip(*candidate_pixel_pairs)
+            pixel_gradients = torch.autograd.grad(loss, evaluator_pixels, create_graph=False)
+            loss = loss.detach()
+            for pixels, pixel_gradient in zip(generated_pixels, pixel_gradients):
+                pixel_delta = (pixels - pixels.detach()).float()
+                loss = loss + (pixel_delta * pixel_gradient.detach().float()).sum()
+
         return loss, stats
 
     def _pixel_shuffle(self, x, scale_factor=0.5):

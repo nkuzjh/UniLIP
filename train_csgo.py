@@ -2876,6 +2876,7 @@ def train(attn_implementation=None, *, probe_request=None):
     model.config.aux_loc_unc_share_loc_noise = csgo_config.get("aux_loc_unc_share_loc_noise", True)
     model.config.aux_loc_unc_eps = float(csgo_config.get("aux_loc_unc_eps", 1e-6))
     model.config.is_aux_loc_combined_em_unc_loss = csgo_config.get("is_aux_loc_combined_em_unc_loss", False)
+    model.config.aux_loc_gradient_mode = csgo_config.get("aux_loc_gradient_mode", "legacy")
     model.config.aux_loc_combined_num_samples = int(csgo_config.get("aux_loc_combined_num_samples", 2))
     model.config.aux_loc_combined_candidate_tau = float(csgo_config.get("aux_loc_combined_candidate_tau", 1.0))
     model.config.aux_loc_combined_unc_metric = csgo_config.get("aux_loc_combined_unc_metric", "residual_l1_normed")
@@ -3186,6 +3187,11 @@ def train(attn_implementation=None, *, probe_request=None):
             raise ValueError("Current implementation only supports noisy_loc_sigma_sampling='gen_matched'.")
         if model.config.noisy_loc_weight_type != "linear_1m_sigma":
             raise ValueError("Current implementation only supports noisy_loc_weight_type='linear_1m_sigma'.")
+
+    if model.config.aux_loc_gradient_mode not in ("legacy", "image_only"):
+        raise ValueError("aux_loc_gradient_mode must be 'legacy' or 'image_only'.")
+    if model.config.aux_loc_gradient_mode == "image_only" and not model.config.is_aux_loc_combined_em_unc_loss:
+        raise ValueError("aux_loc_gradient_mode='image_only' requires combined EM/uncertainty aux-loc.")
 
     aux_loc_multisample_modes = [
         bool(model.config.is_aux_loc_em_loss),
