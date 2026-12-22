@@ -129,5 +129,6 @@ training_checkpoint_steps:
 - 2000
 - 4000
 - 6000
+evaluation_steps: [2000, 4000, final]
 save_final_model_at_output_root: false
 exp40_experiment: exp40_1_s2_both

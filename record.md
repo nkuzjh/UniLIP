@@ -10991,7 +10991,7 @@ exp39_consloc12首个checkpoint为12000；exp38新组首个为local4000。保存
 | exp40_s2_U2_imageonly（12月3日新增） | run_exp40_seen10.py | exp39@12000 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
 | exp40_s2_both | run_exp40_seen10.py | 同上 | local4000／7550 | local4000／7550 | 19550 |
 | [exp40_s2_U5](#exp40-s2-u5) | run_exp40_seen10.py | exp39@12000 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
-| [exp40_s2_U4](#exp40-s2-u4) | run_exp40_seen10.py | exp39@12000 | local2000／4000／6000／7550＋自定义暂停点 | local4000／7550 | 19550 |
+| [exp40_s2_U4](#exp40-s2-u4) | run_exp40_seen10.py | exp39@12000 | local1500／3000／4000／5500／7000／7550＋自定义暂停点 | local4000／7550 | 19550 |
 | [exp40_s2_U2_decay](#exp40-s2-u2-decay) | run_exp40_seen10.py | 标准 U2@local4000（累计16000）完整状态 | 复用4000，新增6000／7550＋自定义暂停点 | 复用4000，新评7550 | 19550 |
 
 定位推理batch32、生成batch16、seed42，metrics参数与infer一致；validation的all只包含定位＋离散生成，test的all额外包含连续生成。定位infer已计算指标，metrics验证定位摘要；生成metrics计算并汇总指标。指标计算batch为1，与推理batch不同。
@@ -11274,16 +11274,18 @@ TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port
 EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
 for STEP in 4000 final; do
   if [[ "$STEP" == 4000 ]]; then
-    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000
+    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000 --resume
   else
     "${RUN[@]}" train "${TRAIN[@]}" --resume --stop-after-step 0
   fi
-  for SPLIT in validation test; do
+  for SPLIT in test; do
     "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
     "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
   done
 done
 ' >> fst_outs/exp40_s2_U5.nohup.out 2>&1 < /dev/null &
+
+  for SPLIT in validation test; do
 ```
 
 **单独恢复训练。** 本组已有完整 checkpoint 时使用。0 直达 final，也可指定大于当前步数的绝对 local 暂停点。
@@ -11314,7 +11316,18 @@ python scripts/run_exp40_seen10.py infer "${EVAL_ARGS[@]}" &&
 
 从 `exp39@12000` 重新开始 Stage 2。相比标准 U2，仅将 `aux_loc_combined_candidate_tau` 从 1 改为 0.001，`unc_tau=1`，aux-loc 仍在 local0～503 升至 1。 [配置](csgo_configs/exp40_s2_U4.yaml)
 
-**首次训练与两次评测。** 省略 `--stop-after-step` 时默认在 2000 保存后暂停。下例先训到 4000，完成 validation 和 test，再从本组 4000 恢复到 7550 并评测。2000 和 6000 只保存，训练继续。
+**2026-12-22 更新。** 在 [U4 YAML](csgo_configs/exp40_s2_U4.yaml) 修改以下两项。步数按 Stage 2 的 optimizer 更新次数计算，`final` 等于 7550。
+
+```yaml
+training_checkpoint_steps: [1500, 3000, 4000, 5500, 7000, final]
+evaluation_steps: [4000, final]
+```
+
+- 两个列表均可自定义，允许省略 4000 或 final。显式评测节点也会保存完整 checkpoint。`evaluation_steps: []` 关闭计划评测。若两个列表均为空且不另设暂停点，训练不会保存可恢复权重。
+- 省略保存列表时，默认每 2000 步及 final 保存。省略评测列表时，默认评测保存计划中的 4000 和 final。两项都省略时，U4 保存 2000／4000／6000／7550，评测 4000／7550。
+- 单独首次执行 train，省略 `--stop-after-step` 会在首个保存点暂停（当前为 1500）。设为 0 可训练到结束，指定其他暂停点会额外保存。旧版 U4 用 `--resume` 后沿用原模型、优化器和训练进度，并按新 YAML 保存后续节点，不补存之前错过的步数。
+
+**首次训练与评测。** 下例从 YAML 读取评测节点。当前先训至 local4000（累计16000），完成 validation 和 test 的推理与评测，再恢复至 final（累计19550）并重复评测。其余节点只保存。若最后一次评测早于 final，命令会继续训练至结束。可先用 `python scripts/run_exp40_seen10.py eval-steps --experiment exp40_s2_U4` 查看评测节点。
 
 ```bash
 mkdir -p fst_outs
@@ -11329,17 +11342,23 @@ RUN=(python scripts/run_exp40_seen10.py)
 COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
 TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT")
 EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
-for STEP in 4000 final; do
-  if [[ "$STEP" == 4000 ]]; then
-    "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000
-  else
-    "${RUN[@]}" train "${TRAIN[@]}" --resume --stop-after-step 0
-  fi
+EVAL_STEPS=$("${RUN[@]}" eval-steps --experiment "$EXPERIMENT")
+START=(--asset-mode minimal)
+LAST_STEP=""
+for STEP in $EVAL_STEPS; do
+  STOP=$STEP
+  if [[ "$STEP" == final ]]; then STOP=0; fi
+  "${RUN[@]}" train "${TRAIN[@]}" "${START[@]}" --stop-after-step "$STOP"
+  START=(--resume)
   for SPLIT in validation test; do
     "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
     "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
   done
+  LAST_STEP=$STEP
 done
+if [[ "$LAST_STEP" != final ]]; then
+  "${RUN[@]}" train "${TRAIN[@]}" "${START[@]}" --stop-after-step 0
+fi
 ' >> fst_outs/exp40_s2_U4.nohup.out 2>&1 < /dev/null &
 ```
 
@@ -11353,7 +11372,7 @@ STOP_AFTER_STEP=0
 python scripts/run_exp40_seen10.py train --experiment "$EXPERIMENT" --resume --stop-after-step "$STOP_AFTER_STEP" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT" --seed 42 --execute
 ```
 
-**单节点推理与评测。** `STEP=4000` 或 `final`，`SPLIT=validation` 或 `test`。
+**单节点推理与评测。** 从当前 YAML 评测列表选择已有 checkpoint，当前为 `STEP=4000` 或 `final`，`SPLIT=validation` 或 `test`。
 
 ```bash
 EXPERIMENT=exp40_s2_U4

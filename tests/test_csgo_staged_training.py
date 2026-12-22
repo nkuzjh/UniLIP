@@ -120,6 +120,71 @@ class CSGOStagedTrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "save_strategy"):
                 validate_checkpoint_saving(args, [2, 5], None, False)
 
+    def test_optional_final_still_requires_an_explicit_bounded_plan(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            args = TrainingArguments(
+                output_dir=output_dir, max_steps=5, save_strategy="no",
+                save_only_model=False, use_cpu=True, report_to="none",
+            )
+
+            def validate(steps, stop=None, **kwargs):
+                return validate_checkpoint_saving(
+                    args, steps, stop, False, require_final_checkpoint=False, **kwargs,
+                )
+
+            for steps in (None, [0], [True], [1.0], [2, 2], [4, 3], [6], (1,)):
+                with self.subTest(steps=steps), self.assertRaises(ValueError):
+                    validate(steps)
+            for stop in (0, True, 2.0, 6):
+                with self.subTest(stop=stop), self.assertRaises(ValueError):
+                    validate([], stop, allow_extra_stop=True)
+            with self.assertRaisesRegex(ValueError, "must be in"):
+                validate([], 3)
+            with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                validate_checkpoint_saving(args, [], None, False, require_final_checkpoint=0)
+            with self.assertRaisesRegex(ValueError, "explicit training_checkpoint_steps"):
+                validate_checkpoint_saving(args, None, None, True, require_final_checkpoint=False)
+            args.max_steps = 0
+            with self.assertRaisesRegex(ValueError, "max_steps"):
+                validate([])
+            args.max_steps = 5
+            args.save_strategy = "steps"
+            with self.assertRaisesRegex(ValueError, "save_strategy"):
+                validate([])
+
+    def test_optional_final_saves_only_listed_steps_and_explicit_pauses(self):
+        for steps, stop in (([], None), ([2, 4], None), ([], 3), ([2], 5)):
+            with self.subTest(steps=steps, stop=stop), tempfile.TemporaryDirectory() as output_dir:
+                args = TrainingArguments(
+                    output_dir=output_dir, max_steps=5, per_device_train_batch_size=1,
+                    save_strategy="no", save_only_model=False, use_cpu=True,
+                    report_to="none", disable_tqdm=True,
+                )
+
+                def make_trainer(pause):
+                    callback = validate_checkpoint_saving(
+                        args, steps, pause, False, allow_extra_stop=True, require_final_checkpoint=False,
+                    )
+                    callbacks = [callback]
+                    if pause is not None:
+                        callbacks.append(StopAndSaveAtStepCallback(pause))
+                    return Trainer(model=TinyTrainModel(PretrainedConfig()), args=args,
+                                   train_dataset=TinyDataset(length=1), callbacks=callbacks)
+
+                root = Path(output_dir)
+                trainer = make_trainer(stop)
+                trainer.train()
+                self.assertEqual(trainer.state.global_step, stop or 5)
+                if stop is not None and stop < 5:
+                    trainer = make_trainer(None)
+                    trainer.train(resume_from_checkpoint=str(root / f"checkpoint-{stop}"))
+                trainer.save_state()
+                state = json.loads((root / "trainer_state.json").read_text())
+                self.assertEqual((state["global_step"], state["max_steps"]), (5, 5))
+                expected = set(steps) | ({stop} if stop is not None else set())
+                self.assertEqual({p.name for p in root.glob("checkpoint-*")},
+                                 {f"checkpoint-{step}" for step in expected})
+
     def test_epoch_end_cannot_request_unlisted_checkpoint(self):
         callback = SaveAtExactStepsCallback([2, 5])
         state = TrainerState(global_step=3, max_steps=5)

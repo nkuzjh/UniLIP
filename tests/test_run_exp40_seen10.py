@@ -139,7 +139,11 @@ class Exp40RunnerTests(unittest.TestCase):
         standard = self.config(RUN.U2_EXPERIMENT)
         for arm, changes in (
             ("exp40_s2_U5", {"alpha_loc_aux_schedule_values": [0.0, 0.5]}),
-            ("exp40_s2_U4", {"aux_loc_combined_candidate_tau": 0.001}),
+            ("exp40_s2_U4", {
+                "aux_loc_combined_candidate_tau": 0.001,
+                "training_checkpoint_steps": [1500, 3000, 4000, 5500, 7000, 7550],
+                "training_stop_after_step": 1500,
+            }),
             ("exp40_s2_U2_decay", {
                 "alpha_loc_aux_schedule_steps": [0, 503, 4000, 7550],
                 "alpha_loc_aux_schedule_values": [0.0, 1.0, 1.0, 0.5],
@@ -165,6 +169,119 @@ class Exp40RunnerTests(unittest.TestCase):
                         self.assertEqual(option(commands[-1], "--test-gen-batch-size"), "16")
                 with self.assertRaisesRegex(ValueError, "evaluation requires checkpoint"):
                     RUN.evaluation_plan(self.args("metrics", arm, "--checkpoint-step", "6000"), cfg)
+
+    def test_u4_custom_saves_but_only_evaluates_4000_and_final(self):
+        arm = RUN.U4_EXPERIMENT
+        steps = [1500, 3000, 4000, 5500, 7000, 7550]
+        self.assertEqual(self.config(arm)["training_stop_after_step"], 1500)
+        args = self.args("train", arm, "--stop-after-step", "4000")
+        cfg = RUN.resolve_config(args, for_training=True)
+        RUN.validate_config(cfg)
+        _, plan, _ = RUN.training_plan(args, cfg)
+        self.assertEqual(plan["runtime"]["checkpoint_steps"], steps)
+        self.assertIsNone(plan["runtime"]["save_total_limit"])
+        self.assertEqual(plan["cumulative_steps"], {str(step): 12000 + step for step in steps})
+        self.assertEqual(plan["evaluation_steps"], {"validation": [4000, 7550], "test": [4000, 7550]})
+        for step in set(steps) - {4000, 7550}:
+            for command in ("infer", "metrics"):
+                args = self.args(command, arm, "--checkpoint-step", str(step))
+                with self.subTest(step=step, command=command), self.assertRaisesRegex(
+                        ValueError, "evaluation requires checkpoint"):
+                    RUN.evaluation_plan(args, cfg)
+        checkpoint, _, _ = self.managed(arm, 3000)
+        args = self.args("train", arm, "--resume", "--stop-after-step", "4000")
+        _, resumed, _ = RUN.training_plan(args, RUN.resolve_config(args, for_training=True))
+        self.assertEqual(resumed["resume_checkpoint"], RUN.relative(checkpoint))
+
+    def test_yaml_schedules_defaults_optional_final_and_eval_only_steps(self):
+        arm = RUN.U4_EXPERIMENT
+        path = RUN.recipe_path(arm)
+        recipe = RUN.read_yaml(path)
+        recipe.pop("training_checkpoint_steps")
+        recipe.pop("evaluation_steps")
+        for overrides, saves, evaluations in (
+            ({}, [2000, 4000, 6000, 7550], [4000, 7550]),
+            ({"training_checkpoint_steps": [1500, 3000]}, [1500, 3000], []),
+            ({"evaluation_steps": [3300]}, [2000, 3300, 4000, 6000, 7550], [3300]),
+            ({"training_checkpoint_steps": [3210, 1234, 1234], "evaluation_steps": [3210]},
+             [1234, 3210], [3210]),
+            ({"training_checkpoint_steps": [500], "evaluation_steps": [3000, "final", 7550]},
+             [500, 3000, 7550], [3000, 7550]),
+            ({"training_checkpoint_steps": [], "evaluation_steps": []}, [], []),
+        ):
+            with self.subTest(overrides=overrides):
+                path.write_text(yaml.safe_dump({**recipe, **overrides}))
+                cfg = self.config(arm)
+                RUN.validate_config(cfg)
+                self.assertEqual(cfg.get("training_stop_after_step"), saves[0] if saves else None)
+                self.assertEqual(cfg["training_checkpoint_steps"], saves)
+                _, plan, _ = RUN.training_plan(self.args("train", arm), cfg)
+                self.assertEqual(plan["runtime"]["checkpoint_steps"], saves)
+                self.assertEqual(plan["evaluation_steps"], dict(validation=evaluations, test=evaluations))
+                with patch("sys.stdout", io.StringIO()) as log:
+                    self.assertEqual(RUN.main(["eval-steps", "--experiment", arm]), 0)
+                self.assertEqual(log.getvalue().split(), ["final" if s == 7550 else str(s) for s in evaluations])
+                for step in evaluations:
+                    for command in ("infer", "metrics"):
+                        args = self.args(command, arm, "--checkpoint-step", str(step))
+                        _, _, snapshot = RUN.evaluation_plan(args, cfg)
+                        self.assertNotIn("evaluation_steps", snapshot)
+        for key in ("training_checkpoint_steps", "evaluation_steps"):
+            for bad in ([0], [-1], [False], [1.1], ["last"], [7551], 1234, None):
+                with self.subTest(field=key, bad=bad), self.assertRaisesRegex(ValueError, key):
+                    path.write_text(yaml.safe_dump({**recipe, key: bad}))
+                    self.config(arm)
+
+    def test_u4_existing_run_can_change_yaml_schedule_without_changing_training(self):
+        arm = RUN.U4_EXPERIMENT
+        checkpoint, saved, old_plan = self.managed(arm, 3000)
+        old_steps = [*range(1000, 7550, 1000), 7550]
+        saved["training_checkpoint_steps"] = old_steps
+        old_plan["runtime"]["checkpoint_steps"] = old_steps
+        old_plan["fingerprint"] = RUN.fingerprint(saved, old_plan["runtime"])
+        out = checkpoint.parent
+        (out / "resolved_config.yaml").write_text(yaml.safe_dump(saved))
+        (out / "experiment_plan.json").write_text(json.dumps(old_plan))
+        path = RUN.recipe_path(arm)
+        recipe = dict(RUN.read_yaml(path), training_checkpoint_steps=[3100, 5500],
+                      evaluation_steps=[3000, 5500])
+        path.write_text(yaml.safe_dump(recipe))
+        args = self.args("infer", arm, "--checkpoint-step", "3000", "--execute")
+        cfg = RUN.resolve_config(args, for_training=False)
+        RUN.validate_config(cfg, allow_legacy_u2=True)
+        self.assertEqual(cfg, saved)
+        RUN.evaluation_plan(args, cfg)
+        args = self.args("train", arm, "--resume", "--stop-after-step", "0")
+        cfg = RUN.resolve_config(args, for_training=True)
+        _, new_plan, _ = RUN.training_plan(args, cfg)
+        self.assertEqual(new_plan["resume_checkpoint"], RUN.relative(checkpoint))
+        self.assertEqual(new_plan["runtime"]["checkpoint_steps"], [3000, 3100, 5500])
+        self.assertEqual(new_plan["evaluation_steps"]["test"], [3000, 5500])
+        self.assertEqual(RUN.read_yaml(out / "resolved_config.yaml"), saved)
+        self.assertEqual(json.loads((out / "experiment_plan.json").read_text()), old_plan)
+        (out / "trainer_state.json").write_text(json.dumps({"global_step": 7550, "max_steps": 7550}))
+        with self.assertRaisesRegex(ValueError, "already reached"):
+            RUN.training_plan(args, cfg)
+
+    def test_replacing_yaml_schedule_keeps_earlier_managed_checkpoints(self):
+        arm = "exp40_s2_P4"
+        checkpoint, _, _ = self.managed(arm, 4000)
+        path = RUN.recipe_path(arm)
+        path.write_text(yaml.safe_dump(dict(RUN.read_yaml(path), training_checkpoint_steps=[5000, 6500],
+                                            evaluation_steps=[6500])))
+        args = self.args("train", arm, "--resume", "--stop-after-step", "0")
+        config = RUN.resolve_config(args, for_training=True)
+        RUN.validate_config(config)
+        commands, plan, out = RUN.training_plan(args, config)
+        self.assertEqual(plan["prior_checkpoint_steps"], [4000])
+        self.assertEqual(plan["runtime"]["checkpoint_steps"], [5000, 6500])
+        self.assertEqual(plan["evaluation_steps"]["validation"], [6500])
+        self.assertEqual(option(commands[0], "--save_total_limit"), "3")
+        (out / "resolved_config.yaml").write_text(yaml.safe_dump(config))
+        (out / "experiment_plan.json").write_text(json.dumps(plan))
+        _, reloaded, _ = RUN.training_plan(args, RUN.resolve_config(args, for_training=True))
+        self.assertEqual(reloaded["resume_checkpoint"], RUN.relative(checkpoint))
+        self.assertEqual(reloaded["fingerprint"], plan["fingerprint"])
 
     def _write_u2_checkpoint(self, out, step, config):
         checkpoint = out / f"checkpoint-{step}"
@@ -425,17 +542,18 @@ class Exp40RunnerTests(unittest.TestCase):
                                 ValueError, "evaluation requires checkpoint"):
                             RUN.evaluation_plan(args, RUN.resolve_config(args, for_training=False))
 
-    def test_u2_previous_three_point_policy_can_resume_and_reuse_evaluation(self):
-        for arm in (RUN.U2_EXPERIMENT, RUN.IMAGE_ONLY_U2_EXPERIMENT):
+    def test_previous_u2_and_u4_save_policies_can_resume_and_reuse_evaluation(self):
+        for arm in (*RUN.U2_EXPERIMENTS, RUN.U4_EXPERIMENT):
             with self.subTest(arm=arm):
                 checkpoint, config, previous = self.managed(arm, 4000)
                 config_path = checkpoint.parent / "resolved_config.yaml"
                 plan_path = checkpoint.parent / "experiment_plan.json"
-                old_steps = [2000, 4000, 7550]
+                new_steps = config["training_checkpoint_steps"]
+                old_steps = [2000, 4000, 6000, 7550] if arm == RUN.U4_EXPERIMENT else [2000, 4000, 7550]
                 config["training_checkpoint_steps"] = old_steps
                 config["training_stop_after_step"] = 4000
                 previous["runtime"]["checkpoint_steps"] = old_steps
-                previous["cumulative_steps"].pop("6000")
+                previous["cumulative_steps"] = {str(step): 12000 + step for step in old_steps}
                 previous["fingerprint"] = RUN.fingerprint(config, previous["runtime"])
                 config_path.write_text(yaml.safe_dump(config))
                 plan_path.write_text(json.dumps(previous))
@@ -455,11 +573,9 @@ class Exp40RunnerTests(unittest.TestCase):
                 resumed = RUN.resolve_config(args, for_training=True)
                 RUN.validate_config(resumed)
                 commands, migrated, _ = RUN.training_plan(args, resumed)
-                self.assertEqual(resumed["training_checkpoint_steps"], [2000, 4000, 6000, 7550])
+                self.assertEqual(resumed["training_checkpoint_steps"], new_steps)
                 self.assertEqual(resumed["training_stop_after_step"], 6000)
-                self.assertEqual(migrated["runtime"], dict(previous["runtime"], checkpoint_steps=[
-                    2000, 4000, 6000, 7550,
-                ]))
+                self.assertEqual(migrated["runtime"], dict(previous["runtime"], checkpoint_steps=new_steps))
                 self.assertEqual(migrated["resume_checkpoint"], RUN.relative(checkpoint))
                 self.assertEqual(migrated["source_checkpoint"], previous["source_checkpoint"])
                 self.assertEqual(option(commands[0], "--max_steps"), "7550")

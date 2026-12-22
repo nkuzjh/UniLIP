@@ -22,10 +22,10 @@ class StopAndSaveAtStepCallback(TrainerCallback):
 class SaveAtExactStepsCallback(TrainerCallback):
     """Restrict Trainer checkpoint saves to selected optimizer steps."""
 
-    def __init__(self, steps):
+    def __init__(self, steps, *, allow_empty=False):
         if (
             not isinstance(steps, list)
-            or not steps
+            or (not steps and not allow_empty)
             or any(isinstance(step, bool) or not isinstance(step, int) or step <= 0 for step in steps)
             or steps != sorted(set(steps))
         ):
@@ -44,7 +44,8 @@ class SaveAtExactStepsCallback(TrainerCallback):
 
 
 def validate_checkpoint_saving(training_args, steps, stop_after_step, save_final_model_at_output_root,
-                               *, allow_checkpoint_rotation=False, allow_extra_stop=False):
+                               *, allow_checkpoint_rotation=False, allow_extra_stop=False,
+                               require_final_checkpoint=True):
     """Validate the opt-in, fully resumable checkpoint plan before training."""
     if not isinstance(save_final_model_at_output_root, bool):
         raise ValueError("save_final_model_at_output_root must be a boolean")
@@ -52,13 +53,22 @@ def validate_checkpoint_saving(training_args, steps, stop_after_step, save_final
         raise ValueError("training_checkpoint_allow_rotation must be a boolean")
     if not isinstance(allow_extra_stop, bool):
         raise ValueError("training_checkpoint_allow_extra_stop must be a boolean")
+    if not isinstance(require_final_checkpoint, bool):
+        raise ValueError("require_final_checkpoint must be a boolean")
     if steps is None:
         if not save_final_model_at_output_root:
             raise ValueError("save_final_model_at_output_root=false requires training_checkpoint_steps")
+        if not require_final_checkpoint:
+            raise ValueError("An optional final checkpoint requires explicit training_checkpoint_steps")
         return None
 
-    callback = SaveAtExactStepsCallback(steps)
-    if training_args.max_steps <= 0 or steps[-1] != training_args.max_steps:
+    # An explicit [] still needs a callback to suppress all automatic saves.
+    callback = SaveAtExactStepsCallback(steps, allow_empty=not require_final_checkpoint)
+    if type(training_args.max_steps) is not int or training_args.max_steps <= 0:
+        raise ValueError("training_checkpoint_steps requires a positive integer max_steps")
+    if steps and steps[-1] > training_args.max_steps:
+        raise ValueError("training_checkpoint_steps must not exceed training max_steps")
+    if require_final_checkpoint and training_args.max_steps not in callback.steps:
         raise ValueError("training_checkpoint_steps must end at training max_steps")
     if stop_after_step is not None:
         if type(stop_after_step) is not int or not 0 < stop_after_step <= training_args.max_steps:

@@ -42,7 +42,6 @@ SOURCE = "outputs/csgo_1b/exp39/checkpoint-12000/model.safetensors"
 SOURCE_STEP = 12000
 SOURCE_HORIZON = 19550
 MAX_STEPS = 7550
-CHECKPOINT_STEPS = (4000, MAX_STEPS)
 MANIFEST = json.loads((ROOT / "data/csgo_benchmark_v2/benchmark_manifest.json").read_text())
 MAPS = MANIFEST["protocol"]["seen_maps"]
 EXPECTED_COUNTS = {"train": 50000, "validation": 5000, "discrete_test": 20000, "continuous_frames": 12800}
@@ -52,28 +51,65 @@ LR_STAGE2.update({k: 1e-4 for k in ("action_dit_projector_lr", "action_dit_conne
 LR_STAGE2_1 = {key: (3e-5 if value == 2e-5 else 1.5e-4)
                for key, value in LR_STAGE2.items()}
 LEGACY_SPEC = {"source": SOURCE, "source_step": SOURCE_STEP, "max_steps": MAX_STEPS,
-               "checkpoint_steps": CHECKPOINT_STEPS, "warmup_steps": 252,
+               "warmup_steps": 252,
                "ramp_step": 503, "save_total_limit": 2, "learning_rates": LR_STAGE2}
-U2_SPEC = {**LEGACY_SPEC, "checkpoint_steps": (2000, 4000, 6000, MAX_STEPS),
-           "evaluation_steps": CHECKPOINT_STEPS, "save_total_limit": None, "allow_extra_stop": True}
-PREVIOUS_U2_SPEC = {**U2_SPEC, "checkpoint_steps": (2000, 4000, MAX_STEPS)}
+U2_SPEC = {**LEGACY_SPEC, "save_total_limit": None, "allow_extra_stop": True}
 NEW_SPEC = {"source": "outputs/csgo_1b/exp39/checkpoint-16000/model.safetensors",
-            "source_step": 16000, "max_steps": 6000, "checkpoint_steps": (2000, 4000, 6000),
+            "source_step": 16000, "max_steps": 6000,
             "warmup_steps": 200, "ramp_step": 400, "save_total_limit": 3,
             "learning_rates": LR_STAGE2_1}
 EXPERIMENT_SPECS = {**dict.fromkeys(EXPERIMENTS, LEGACY_SPEC), **dict.fromkeys(U2_FAMILY, U2_SPEC),
-                    DECAY_EXPERIMENT: {**U2_SPEC, "checkpoint_steps": (FORK_STEP, 6000, MAX_STEPS),
-                                       "first_stop": 6000},
                     "exp40_1_s2_both": NEW_SPEC}
 RECIPE_OVERRIDES = {"model_name_or_path", "pi05_pytorch_weight_path", "data_dir", "benchmark_v2_asset_manifest", "seed", "training_stop_after_step"}
-U2_TRAINING_ONLY_FIELDS = ("training_checkpoint_steps", "training_checkpoint_allow_extra_stop")
+SCHEDULE_FIELDS = ("training_checkpoint_steps", "evaluation_steps")
 
 
-def experiment_spec(experiment: str) -> dict:
+def base_spec(experiment: str) -> dict:
     try:
         return EXPERIMENT_SPECS[experiment]
     except KeyError as exc:
         raise ValueError(f"Unknown experiment: {experiment}") from exc
+
+
+def parse_steps(values: list, maximum: int, field: str) -> list[int]:
+    if not isinstance(values, list):
+        raise ValueError(f"{field} must be a list of local steps or final")
+    steps = [maximum if step == "final" else step for step in values]
+    if any(type(step) is not int or not 1 <= step <= maximum for step in steps):
+        raise ValueError(f"{field} requires integers in 1..{maximum} or final")
+    return sorted(set(steps))
+
+
+def experiment_spec(experiment: str, recipe: dict | None = None) -> dict:
+    """Resolve the current YAML schedule independently of training identity."""
+    spec = base_spec(experiment).copy()
+    if recipe is None:
+        recipe = read_yaml(recipe_path(experiment))
+    maximum = spec["max_steps"]
+    default_saves = [*range(2000, maximum, 2000), maximum]
+    saves = parse_steps(recipe.get("training_checkpoint_steps", default_saves),
+                        maximum, "training_checkpoint_steps")
+    # Never add a default evaluation to a deliberately shorter save list.
+    defaults = [s for s in (4000, maximum) if s in saves]
+    evaluations = parse_steps(recipe.get("evaluation_steps", defaults), maximum, "evaluation_steps")
+    saves = sorted(set(saves).union(evaluations))
+    start = FORK_STEP if experiment == DECAY_EXPERIMENT else 0
+    spec["checkpoint_steps"] = tuple(saves)
+    spec["evaluation_steps"] = tuple(evaluations)
+    spec["first_stop"] = next((step for step in saves if step > start), None)
+    if spec["save_total_limit"] is not None:
+        spec["save_total_limit"] = max(len(saves), spec["save_total_limit"])
+    return spec
+
+
+def apply_save_policy(config: dict, spec: dict) -> dict:
+    # Evaluation is a runner setting, recorded in experiment_plan.json. Keeping
+    # it out of the Trainer config allows evaluating a previously saved model.
+    updated = dict(config, training_checkpoint_steps=list(spec["checkpoint_steps"]))
+    updated.pop("evaluation_steps", None)
+    if config.get("exp40_experiment") == U2_EXPERIMENT and "training_checkpoint_allow_extra_stop" not in config:
+        updated["training_checkpoint_allow_extra_stop"] = True
+    return updated
 
 
 def valid_stop_step(spec: dict, step: int) -> bool:
@@ -82,18 +118,6 @@ def valid_stop_step(spec: dict, step: int) -> bool:
     if spec.get("allow_extra_stop"):
         return 0 < step <= spec["max_steps"]
     return step in spec["checkpoint_steps"]
-
-
-def previous_u2_spec(config: dict) -> dict | None:
-    arm = config.get("exp40_experiment")
-    steps = config.get("training_checkpoint_steps")
-    if (arm in U2_EXPERIMENTS and steps == list(PREVIOUS_U2_SPEC["checkpoint_steps"])
-            and config.get("training_checkpoint_allow_extra_stop") is True):
-        return PREVIOUS_U2_SPEC
-    if (arm == U2_EXPERIMENT and steps == list(CHECKPOINT_STEPS)
-            and "training_checkpoint_allow_extra_stop" not in config):
-        return LEGACY_SPEC
-    return None
 
 
 def path_in_repo(path: str | Path) -> Path:
@@ -148,7 +172,7 @@ def trainer_state(path: Path) -> dict:
 
 def final_checkpoint_step(experiment: str) -> int:
     """Require the managed final local checkpoint to be complete."""
-    max_steps = experiment_spec(experiment)["max_steps"]
+    max_steps = base_spec(experiment)["max_steps"]
     out = output_dir(experiment)
     if not (out / "resolved_config.yaml").is_file() or not (out / "experiment_plan.json").is_file():
         raise ValueError(f"Final evaluation requires a managed training recipe: {out}")
@@ -160,7 +184,8 @@ def final_checkpoint_step(experiment: str) -> int:
 
 
 def resolve_config(args: argparse.Namespace, *, for_training: bool) -> dict:
-    spec = experiment_spec(args.experiment)
+    recipe = read_yaml(recipe_path(args.experiment))
+    spec = experiment_spec(args.experiment, recipe)
     out = output_dir(args.experiment)
     saved = out / "resolved_config.yaml"
     if (args.resume or not for_training) and saved.is_file():
@@ -168,11 +193,11 @@ def resolve_config(args: argparse.Namespace, *, for_training: bool) -> dict:
     elif not for_training and args.execute:
         raise ValueError(f"Evaluation requires saved training recipe: {saved}")
     elif not for_training:
-        config = read_yaml(recipe_path(args.experiment))
+        config = recipe
     elif args.resume:
         raise ValueError(f"Resume requires saved training recipe: {saved}")
     else:
-        config = read_yaml(recipe_path(args.experiment))
+        config = recipe
     if config.get("exp40_experiment") != args.experiment:
         raise ValueError("Saved/source recipe belongs to another exp40 arm")
     original = copy.deepcopy(config)
@@ -193,17 +218,15 @@ def resolve_config(args: argparse.Namespace, *, for_training: bool) -> dict:
             if config.get(key) != original.get(key, "UniLIP-1B" if key == "model_name_or_path" else None):
                 raise ValueError(f"Saved training recipe differs in {key}")
         config = original
+    if for_training or not saved.is_file():
+        config = apply_save_policy(config, spec)
     if for_training:
         if args.resume and args.seed != config.get("seed"):
             raise ValueError("Resume seed differs from saved training recipe")
-        if args.resume and previous_u2_spec(config):
-            config["training_checkpoint_steps"] = list(spec["checkpoint_steps"])
-            config["training_checkpoint_allow_extra_stop"] = True
         config["seed"] = args.seed
-        if not args.resume and args.stop_after_step is None:
-            config["training_stop_after_step"] = spec.get("first_stop", spec["checkpoint_steps"][0])
-        if args.resume and args.stop_after_step is None and spec.get("allow_extra_stop"):
-            config.pop("training_stop_after_step", None)
+        config.pop("training_stop_after_step", None)
+        if not args.resume and args.stop_after_step is None and spec["first_stop"] is not None:
+            config["training_stop_after_step"] = spec["first_stop"]
         if args.stop_after_step is not None:
             if args.stop_after_step != 0 and not valid_stop_step(spec, args.stop_after_step):
                 allowed = (f"in [0, {spec['max_steps']}]" if spec.get("allow_extra_stop")
@@ -218,16 +241,16 @@ def resolve_config(args: argparse.Namespace, *, for_training: bool) -> dict:
 
 def validate_config(config: dict, *, allow_legacy_u2: bool = False) -> None:
     experiment = config.get("exp40_experiment")
-    spec = experiment_spec(experiment)
     expected = read_yaml(recipe_path(experiment))
-    previous = previous_u2_spec(config) if allow_legacy_u2 else None
-    if previous is not None:
-        spec = previous
-        expected["training_checkpoint_steps"] = list(spec["checkpoint_steps"])
-        if not spec.get("allow_extra_stop"):
-            expected.pop("training_checkpoint_allow_extra_stop", None)
-    checkpoint_steps = spec["checkpoint_steps"]
+    spec = experiment_spec(experiment, expected)
+    # Legacy standard U2 did not yet support saving at arbitrary pause steps.
+    if (allow_legacy_u2 and experiment == U2_EXPERIMENT
+            and "training_checkpoint_allow_extra_stop" not in config):
+        expected.pop("training_checkpoint_allow_extra_stop", None)
+        spec["allow_extra_stop"] = False
     for key in set(config) | set(expected):
+        if key in SCHEDULE_FIELDS:
+            continue
         if key not in RECIPE_OVERRIDES and config.get(key, object()) != expected.get(key, object()):
             raise ValueError(f"{experiment} recipe differs in fixed field {key}")
     if config.get("benchmark_v2_manifest") != "data/csgo_benchmark_v2/benchmark_manifest.json":
@@ -249,14 +272,16 @@ def validate_config(config: dict, *, allow_legacy_u2: bool = False) -> None:
         raise ValueError(f"exp40 requires strict model-only initialization from exp39@{spec['source_step']}")
     if any(config.get(k) for k in ("resume_ckpt_path", "base_init_ckpt_path", "gen_init_ckpt_path", "loc_init_ckpt_path")):
         raise ValueError("exp40 may not initialize from another checkpoint")
-    if config.get("training_checkpoint_steps") != list(checkpoint_steps):
-        raise ValueError(f"Fixed checkpoint steps must be {checkpoint_steps}")
+    if "training_checkpoint_steps" in config:
+        parse_steps(config["training_checkpoint_steps"], spec["max_steps"], "training_checkpoint_steps")
+    if "evaluation_steps" in config:
+        parse_steps(config["evaluation_steps"], spec["max_steps"], "evaluation_steps")
     if spec.get("allow_extra_stop") and config.get("training_checkpoint_allow_extra_stop") is not True:
         raise ValueError("U2 requires saving at custom pause steps")
     if config.get("save_final_model_at_output_root") is not False:
         raise ValueError("Root model export must be disabled")
     stop = config.get("training_stop_after_step")
-    if stop is not None and not valid_stop_step(spec, stop):
+    if stop is not None and (type(stop) is not int or not 0 < stop <= spec["max_steps"]):
         raise ValueError("Invalid exp40 stop step")
     if experiment == DECAY_EXPERIMENT:
         if config.get("training_fork_checkpoint") != FORK_PATH:
@@ -309,21 +334,23 @@ def fingerprint(config: dict, runtime: dict) -> str:
     return hashlib.sha256(json.dumps({"config": fixed, "runtime": runtime}, sort_keys=True).encode()).hexdigest()
 
 
-def matches_previous_u2_plan(out: Path, plan: dict, identity: str) -> bool:
-    """Verify the original signature, then compare with only the save policy upgraded."""
-    if out.name not in U2_EXPERIMENTS or plan.get("experiment") != out.name:
+def matches_saved_plan(out: Path, plan: dict, identity: str, spec: dict) -> bool:
+    """Verify the original signature before applying any YAML schedule changes."""
+    if plan.get("experiment") != out.name:
         return False
     saved = read_yaml(out / "resolved_config.yaml")
-    old_spec = previous_u2_spec(saved)
     runtime = plan.get("runtime", {})
-    if (not old_spec or saved.get("exp40_experiment") != out.name
-            or runtime.get("checkpoint_steps") != list(old_spec["checkpoint_steps"])
-            or "save_total_limit" not in runtime or runtime["save_total_limit"] != old_spec["save_total_limit"]
+    prior_steps = saved.get("training_checkpoint_steps")
+    if (saved.get("exp40_experiment") != out.name or not isinstance(prior_steps, list)
+            or runtime.get("checkpoint_steps") != prior_steps or "save_total_limit" not in runtime
             or fingerprint(saved, runtime) != plan.get("fingerprint")):
         return False
-    steps = list(U2_SPEC["checkpoint_steps"])
-    upgraded = dict(saved, training_checkpoint_steps=steps, training_checkpoint_allow_extra_stop=True)
-    upgraded_runtime = dict(runtime, checkpoint_steps=steps, save_total_limit=U2_SPEC["save_total_limit"])
+    if plan["fingerprint"] == identity:
+        return True
+    validate_config(saved, allow_legacy_u2=True)
+    upgraded = apply_save_policy(saved, spec)
+    upgraded_runtime = dict(runtime, checkpoint_steps=upgraded["training_checkpoint_steps"],
+                            save_total_limit=spec["save_total_limit"])
     return fingerprint(upgraded, upgraded_runtime) == identity
 
 
@@ -333,7 +360,7 @@ def latest_checkpoint(out: Path) -> Path | None:
 
 
 def valid_source_record(record: object, experiment: str) -> bool:
-    spec = experiment_spec(experiment)
+    spec = base_spec(experiment)
     return (isinstance(record, dict)
             and record.get("path") == spec["source"] and record.get("step") == spec["source_step"]
             and isinstance(record.get("sha256"), str)
@@ -342,9 +369,9 @@ def valid_source_record(record: object, experiment: str) -> bool:
 
 
 def check_sibling_source(experiment: str, source_record: dict) -> None:
-    spec = experiment_spec(experiment)
+    spec = base_spec(experiment)
     for sibling in EXPERIMENTS:
-        if sibling == experiment or experiment_spec(sibling)["source"] != spec["source"]:
+        if sibling == experiment or base_spec(sibling)["source"] != spec["source"]:
             continue
         sibling_plan = output_dir(sibling) / "experiment_plan.json"
         if sibling_plan.is_file():
@@ -355,20 +382,21 @@ def check_sibling_source(experiment: str, source_record: dict) -> None:
                 raise ValueError(f"exp40 sibling {sibling} uses a different source")
 
 
-def check_resume(out: Path, identity: str, resume: bool) -> tuple[Path | None, dict | None]:
-    spec = experiment_spec(out.name)
+def check_resume(out: Path, identity: str, resume: bool, spec: dict) -> tuple[Path | None, dict | None]:
     plan_path = out / "experiment_plan.json"
     present_steps = {int(p.name[11:]) for p in out.glob("checkpoint-*")
                      if p.is_dir() and p.name[11:].isdigit()}
-    if any(not valid_stop_step(spec, step) for step in present_steps):
+    if any(not 0 < step <= spec["max_steps"] for step in present_steps):
         raise ValueError(f"Unexpected exp40 checkpoint steps: {sorted(present_steps)}")
+    # Completing a schedule without saving final still leaves Trainer state.
+    root_state = out / "trainer_state.json"
+    if root_state.is_file() and trainer_state(root_state)["global_step"] == spec["max_steps"]:
+        raise ValueError("Experiment already reached its final training step")
     if (out / "model.safetensors").exists():
         raise ValueError("Unexpected exp40 root model export")
     checkpoint = latest_checkpoint(out)
     plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else None
-    matches_plan = plan is not None and plan.get("fingerprint") == identity
-    if plan is not None and not matches_plan:
-        matches_plan = matches_previous_u2_plan(out, plan, identity)
+    matches_plan = plan is not None and matches_saved_plan(out, plan, identity, spec)
     if not resume:
         if checkpoint or (out / "model.safetensors").exists():
             raise ValueError(f"Existing run at {out}; use --resume")
@@ -379,6 +407,12 @@ def check_resume(out: Path, identity: str, resume: bool) -> tuple[Path | None, d
         raise ValueError("--resume requires a managed full checkpoint")
     if not matches_plan:
         raise ValueError("Resume recipe or runtime changed")
+    if not spec.get("allow_extra_stop"):
+        # Preserve checkpoints created under an earlier YAML schedule. Reject
+        # unrelated directories never listed by this managed run.
+        known = set(plan["runtime"]["checkpoint_steps"]) | set(plan.get("prior_checkpoint_steps", []))
+        if not present_steps <= known:
+            raise ValueError(f"Unexpected exp40 checkpoint steps: {sorted(present_steps - known)}")
     for filename in ("trainer_state.json", "training_args.bin", "model.safetensors"):
         if not (checkpoint / filename).is_file():
             raise ValueError(f"Incomplete resume checkpoint: missing {filename}")
@@ -412,6 +446,8 @@ def check_resume(out: Path, identity: str, resume: bool) -> tuple[Path | None, d
 
 def training_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[str]], dict, Path]:
     spec = experiment_spec(args.experiment)
+    if config.get("training_checkpoint_steps") != list(spec["checkpoint_steps"]):
+        raise ValueError("Checkpoint schedule changed during planning; rerun the command")
     devices = args.cuda_devices.split(",")
     if not all(d.strip() for d in devices) or len(set(devices)) != len(devices):
         raise ValueError("--cuda-devices must list distinct devices")
@@ -419,15 +455,20 @@ def training_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[str
     if micro <= 0 or 128 % (len(devices) * micro):
         raise ValueError("GPU count × micro batch must divide source batch 128")
     gas = 128 // (len(devices) * micro)
+    out = output_dir(args.experiment)
+    if args.resume and spec["save_total_limit"] is not None:
+        # A shorter replacement schedule must not rotate previously saved weights.
+        existing = {int(p.name[11:]) for p in out.glob("checkpoint-*")
+                    if p.is_dir() and p.name[11:].isdigit()}
+        spec["save_total_limit"] = max(spec["save_total_limit"], len(existing.union(spec["checkpoint_steps"])))
     runtime = dict(epochs=50, source_batch=128, world_size=len(devices), micro_batch=micro,
                    gradient_accumulation_steps=gas, seed=args.seed, checkpoint_steps=list(spec["checkpoint_steps"]),
                    save_total_limit=spec["save_total_limit"], report_to=args.report_to, max_steps=spec["max_steps"],
                    warmup_steps=spec["warmup_steps"], warmup_ratio=0.0,
                    optimizer="adamw_torch", adam_beta1=0.9, adam_beta2=0.999,
                    adam_epsilon=1e-8, weight_decay=0.0, max_grad_norm=1.0)
-    out = output_dir(args.experiment)
     identity = fingerprint(config, runtime)
-    checkpoint, previous = check_resume(out, identity, args.resume)
+    checkpoint, previous = check_resume(out, identity, args.resume, spec)
     if checkpoint:
         state = trainer_state(checkpoint / "trainer_state.json")
         if state["max_steps"] != spec["max_steps"]:
@@ -457,13 +498,19 @@ def training_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[str
                            gradient_checkpointing=True, lazy_preprocess=True, fix_vit=config["fix_vit"],
                            fix_llm=config["fix_llm"], fix_connect=config["fix_connect"], fix_dit=config["fix_dit"]).items():
         cmd.extend(["--" + key, str(value)])
-    eval_steps = list(spec.get("evaluation_steps", spec["checkpoint_steps"]))
+    eval_steps = list(spec["evaluation_steps"])
     metadata = dict(experiment=args.experiment, fingerprint=identity, runtime=runtime, command=cmd,
                     resume_checkpoint=relative(checkpoint) if checkpoint else None,
                     source_checkpoint=previous.get("source_checkpoint") if previous else None,
                     evaluation_steps={"validation": eval_steps, "test": eval_steps},
                     cumulative_steps={str(step): spec["source_step"] + step for step in spec["checkpoint_steps"]},
                     dataset_counts=dict(EXPECTED_COUNTS))
+    if previous and not spec.get("allow_extra_stop"):
+        prior = set(previous["runtime"]["checkpoint_steps"]) | set(previous.get("prior_checkpoint_steps", []))
+        retained = [step for step in prior - set(spec["checkpoint_steps"])
+                    if (out / f"checkpoint-{step}").is_dir()]
+        if retained:
+            metadata["prior_checkpoint_steps"] = sorted(retained)
     if args.experiment == DECAY_EXPERIMENT:
         if previous:
             metadata["fork_checkpoint"] = previous["fork_checkpoint"]
@@ -500,7 +547,7 @@ def tensor_header(path: Path) -> dict:
 
 def preflight_stage2_source(config: dict) -> dict:
     """Pin the selected managed exp39 model without requiring Stage 1 completion."""
-    spec = experiment_spec(config["exp40_experiment"])
+    spec = base_spec(config["exp40_experiment"])
     source_path, source_step = spec["source"], spec["source_step"]
     if config.get("finetune_init_ckpt_path") != source_path:
         raise ValueError(f"exp40 source must be exp39@{source_step}")
@@ -721,9 +768,10 @@ def validate_batched_localization_summary(config_path: Path, config: dict,
 def evaluation_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[str]], Path, dict]:
     spec = experiment_spec(args.experiment)
     step = spec["max_steps"] if args.checkpoint_step == "final" else args.checkpoint_step
-    eval_steps = spec.get("evaluation_steps", spec["checkpoint_steps"])
+    eval_steps = spec["evaluation_steps"]
     if step not in eval_steps:
-        raise ValueError(f"exp40 evaluation requires checkpoint {eval_steps}; final={spec['max_steps']}")
+        raise ValueError(f"exp40 evaluation requires checkpoint {eval_steps} per {recipe_path(args.experiment)} "
+                         f"(final={spec['max_steps']})")
     if "," in args.cuda_devices:
         raise ValueError("Evaluation uses one device")
     checkpoint = Path("outputs/csgo_1b") / args.experiment / f"checkpoint-{step}" / "model.safetensors"
@@ -755,10 +803,9 @@ def evaluation_plan(args: argparse.Namespace, config: dict) -> tuple[list[list[s
     config["benchmark_v2_split"] = split
     config["seed"] = args.seed
     config.pop("training_stop_after_step", None)
-    if args.experiment in U2_FAMILY:
-        config.pop("training_fork_checkpoint", None)
-        for key in U2_TRAINING_ONLY_FIELDS:
-            config.pop(key, None)
+    config.pop("training_fork_checkpoint", None)
+    for key in (*SCHEDULE_FIELDS, "training_checkpoint_allow_extra_stop"):
+        config.pop(key, None)
     if args.experiment == IMAGE_ONLY_U2_EXPERIMENT:
         config.pop("aux_loc_gradient_mode", None)
     for key in ("is_loc_aux_loss", "is_aux_loc_combined_em_unc_loss", "is_loc_perception_loss"):
@@ -811,7 +858,8 @@ def parse_checkpoint_step(value: str) -> int | str:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=("validate", "train", "infer", "metrics"))
+    p.add_argument("command", choices=("validate", "eval-steps", "train", "infer", "metrics"),
+                   help="eval-steps prints the configured evaluation steps for shell loops")
     p.add_argument("--experiment", choices=EXPERIMENTS)
     p.add_argument("--execute", action="store_true")
     p.add_argument("--resume", action="store_true")
@@ -838,7 +886,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command != "train" and (args.resume or args.stop_after_step is not None):
             raise ValueError("--resume and --stop-after-step apply only to train")
-        if args.command in ("train", "validate") and args.checkpoint_step is not None:
+        if args.command in ("train", "validate", "eval-steps") and args.checkpoint_step is not None:
             raise ValueError("--checkpoint-step applies only to infer/metrics")
         if args.asset_mode == "full" and args.command in ("train", "validate") and not args.resume and not args.data_dir:
             raise ValueError("--asset-mode full requires --data-dir for a fresh recipe")
@@ -848,14 +896,21 @@ def main(argv: list[str] | None = None) -> int:
                 local.experiment = name
                 config = resolve_config(local, for_training=True)
                 validate_config(config)
-            print("Validated fixed exp40 Seen10 recipes; no files written or jobs launched.")
+            print("Validated exp40 Seen10 recipes; no files written or jobs launched.")
             return 0
         if args.experiment is None:
             raise ValueError("--experiment is required")
+        if args.command == "eval-steps":
+            spec = experiment_spec(args.experiment)
+            print(" ".join("final" if step == spec["max_steps"] else str(step)
+                           for step in spec["evaluation_steps"]))
+            return 0
         config = resolve_config(args, for_training=args.command == "train")
         validate_config(config, allow_legacy_u2=args.command in ("infer", "metrics"))
         if args.command == "train":
             commands, metadata, out = training_plan(args, config)
+            print(f"Local checkpoint steps: {metadata['runtime']['checkpoint_steps']}; "
+                  f"evaluation steps: {metadata['evaluation_steps']['test']}")
             if not args.resume and args.experiment == DECAY_EXPERIMENT:
                 print(f"Fork full state: {FORK_PATH} -> {metadata['resume_checkpoint']} (4000/7550)")
             if args.execute and not args.resume:
@@ -881,9 +936,8 @@ def main(argv: list[str] | None = None) -> int:
             for snapshot_path, snapshot_cfg in snapshots.items():
                 if snapshot_path.is_file():
                     existing = read_yaml(snapshot_path)
-                    if args.experiment == U2_EXPERIMENT:
-                        for key in U2_TRAINING_ONLY_FIELDS:
-                            existing.pop(key, None)
+                    for key in (*SCHEDULE_FIELDS, "training_checkpoint_allow_extra_stop"):
+                        existing.pop(key, None)
                     if existing != snapshot_cfg:
                         raise ValueError(f"Existing evaluation settings differ: {relative(snapshot_path)}")
                 elif args.execute and args.command == "metrics":
