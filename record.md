@@ -11272,7 +11272,7 @@ RUN=(python scripts/run_exp40_seen10.py)
 COMMON=(--experiment "$EXPERIMENT" --seed 42 --execute)
 TRAIN=("${COMMON[@]}" --micro-batch 4 --cuda-devices "$TRAIN_GPUS" --master-port "$MASTER_PORT")
 EVAL=("${COMMON[@]}" --task all --test-loc-batch-size 32 --test-gen-batch-size 16 --cuda-devices "$EVAL_GPU")
-for STEP in 4000 final; do
+for STEP in final; do
   if [[ "$STEP" == 4000 ]]; then
     "${RUN[@]}" train "${TRAIN[@]}" --asset-mode minimal --stop-after-step 4000 --resume
   else
@@ -11284,6 +11284,8 @@ for STEP in 4000 final; do
   done
 done
 ' >> fst_outs/exp40_s2_U5.nohup.out 2>&1 < /dev/null &
+
+for STEP in 4000 final; do
 
   for SPLIT in validation test; do
 ```
@@ -11350,7 +11352,7 @@ for STEP in $EVAL_STEPS; do
   if [[ "$STEP" == final ]]; then STOP=0; fi
   "${RUN[@]}" train "${TRAIN[@]}" "${START[@]}" --stop-after-step "$STOP"
   START=(--resume)
-  for SPLIT in validation test; do
+  for SPLIT in test; do
     "${RUN[@]}" infer "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
     "${RUN[@]}" metrics "${EVAL[@]}" --checkpoint-step "$STEP" --split "$SPLIT"
   done
@@ -11360,6 +11362,8 @@ if [[ "$LAST_STEP" != final ]]; then
   "${RUN[@]}" train "${TRAIN[@]}" "${START[@]}" --stop-after-step 0
 fi
 ' >> fst_outs/exp40_s2_U4.nohup.out 2>&1 < /dev/null &
+
+  for SPLIT in validation test; do
 ```
 
 **单独恢复训练。** 本组已有完整 checkpoint 时使用。0 直达 final，也可指定大于当前步数的绝对 local 暂停点。
@@ -11389,6 +11393,8 @@ python scripts/run_exp40_seen10.py infer "${EVAL_ARGS[@]}" &&
 ### exp40_s2_U2_decay：复用标准 U2 的 local4000，后半程减权
 
 训练从标准 `exp40_s2_U2` 的 local4000（累计16000）分叉，继续 **3550 步**。保持 `candidate_tau=1`，aux-loc 从 local4000 的 1 线性降至 local7550 的 0.5。保留原 7550 步学习率调度，恢复模型、optimizer、scheduler、各 rank 的 RNG 和 Trainer 状态。
+
+**2026-12-27 保存与评测。** 省略 `training_checkpoint_steps`，按默认规则每 2000 步保存，另存 final。从 local4000 续训后新增 6000 和 7550 两份 checkpoint。`evaluation_steps: [4000, final]`，6000 仅用于恢复训练。
 
 首次在训练服务器准备 `outputs/csgo_1b/exp40_s2_U2/` 下的 `resolved_config.yaml`、`experiment_plan.json` 和**完整** `checkpoint-4000/`（含 `global_step4000/`），无需另备 `exp39` 权重。入口将父 checkpoint 复制到 `outputs/csgo_1b/exp40_s2_U2_decay/checkpoint-4000/`，复制额外占约 9.5 GiB。新训练和评测使用独立目录。保持父实验的两卡、micro4、GAS16、seed42、minimal 后端及数据路径。 [配置](csgo_configs/exp40_s2_U2_decay.yaml)
 

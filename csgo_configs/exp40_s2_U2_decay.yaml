@@ -3,7 +3,7 @@
 # Match the parent's world size, micro batch, seed and assets (here: 2 x 4, GAS 16, seed 42, minimal).
 # For a full-asset parent only: --asset-mode full --data-dir PATH with the same path as the parent.
 # Keep the 7550-step LR clock. At 4000 start linear decay 1 -> 0.5. First default pause: 6000.
-# Inherit 4000, save 6000 and 7550 plus custom pauses. Reuse U2 evaluation at 4000; evaluate final.
+# Inherit 4000. Use the default 2000-step save interval plus final and any custom pause.
 # After the private checkpoint exists, --resume always uses this arm's latest full state.
 debug: false
 is_multi_task: true
@@ -121,10 +121,9 @@ alpha_loc_aux_schedule_values:
 - 1.0
 - 1.0
 - 0.5
-training_checkpoint_steps:
-- 4000
-- 6000
-- 7550
+# Omit training_checkpoint_steps: save at 6000 and final (7550) after the fork.
+# Reuse the parent evaluation at 4000 and run new evaluations at final.
+evaluation_steps: [4000, final]
 training_checkpoint_allow_extra_stop: true
 save_final_model_at_output_root: false
 exp40_experiment: exp40_s2_U2_decay

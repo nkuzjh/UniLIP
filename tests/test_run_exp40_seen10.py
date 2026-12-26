@@ -344,6 +344,9 @@ class Exp40RunnerTests(unittest.TestCase):
             plan_path = out / "experiment_plan.json"
             plan = json.loads(plan_path.read_text())
             self.assertEqual(plan["source_checkpoint"], original["source_checkpoint"])
+            self.assertEqual(plan["runtime"]["checkpoint_steps"], [4000, 6000, 7550])
+            self.assertEqual(plan["cumulative_steps"], {"4000": 16000, "6000": 18000, "7550": 19550})
+            self.assertEqual(plan["evaluation_steps"], {"validation": [4000, 7550], "test": [4000, 7550]})
             fork = plan["fork_checkpoint"]
             self.assertEqual(fork["experiment"], RUN.U2_EXPERIMENT)
             self.assertEqual(fork["step"], 4000)

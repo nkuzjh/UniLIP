@@ -86,14 +86,15 @@ def experiment_spec(experiment: str, recipe: dict | None = None) -> dict:
     if recipe is None:
         recipe = read_yaml(recipe_path(experiment))
     maximum = spec["max_steps"]
-    default_saves = [*range(2000, maximum, 2000), maximum]
+    start = FORK_STEP if experiment == DECAY_EXPERIMENT else 0
+    # A fork inherits its starting checkpoint, not the parent's earlier saves.
+    default_saves = [step for step in range(2000, maximum, 2000) if step >= start] + [maximum]
     saves = parse_steps(recipe.get("training_checkpoint_steps", default_saves),
                         maximum, "training_checkpoint_steps")
     # Never add a default evaluation to a deliberately shorter save list.
     defaults = [s for s in (4000, maximum) if s in saves]
     evaluations = parse_steps(recipe.get("evaluation_steps", defaults), maximum, "evaluation_steps")
     saves = sorted(set(saves).union(evaluations))
-    start = FORK_STEP if experiment == DECAY_EXPERIMENT else 0
     spec["checkpoint_steps"] = tuple(saves)
     spec["evaluation_steps"] = tuple(evaluations)
     spec["first_stop"] = next((step for step in saves if step > start), None)
